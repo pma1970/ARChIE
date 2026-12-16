@@ -1,0 +1,173 @@
+#pragma once
+
+#include "core/device_context.hpp"
+#include "core/memory.hpp"
+
+#include <sycl/sycl.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace iearc {
+
+struct HybridStateConfig {
+    std::size_t n_layers = 0;
+    std::size_t full_attention_interval = 4;  // layer idx % interval == interval - 1 -> full attn
+    std::size_t max_seq_len = 8192;
+
+    // Full GQA Attention parameters
+    std::size_t n_kv_heads = 4;
+    std::size_t attn_head_dim = 256;
+
+    // Gated DeltaNet / SSM parameters
+    std::size_t ssm_n_v_heads = 32;
+    std::size_t ssm_head_dim = 128;
+    std::size_t ssm_conv_channels = 8192;
+    std::size_t ssm_conv_kernel = 4;  // stores kernel-1 = 3 history slots
+
+    // Optional Qwen4 PLE dilated conv1d state (0 = disabled, e.g. Qwen 3.5)
+    std::size_t ple_conv_channels = 0;  // hc * hidden_size = 8192
+    std::size_t ple_conv_hist = 0;      // (conv_kernel - 1) * ngram_size = 9
+
+    // Optional Qwen4 QSA Sparse Attention Indexer caches (0 = disabled)
+    std::size_t qsa_kpool = 0;          // 4 for Qwen4-35B-A3B
+    std::size_t qsa_idx_dim = 0;        // 128 for Qwen4-35B-A3B
+
+    bool is_full_attention_layer(std::size_t layer) const noexcept {
+        return ((layer + 1) % full_attention_interval) == 0;
+    }
+};
+
+// Holds all GPU-resident state for one active sequence:
+//   - FP16 K/V caches for full-attention layers only
+//   - FP32 DeltaNet [n_v_heads, head_dim, head_dim] & Conv1D [3, channels] states for SSM layers
+class HybridSequenceState {
+public:
+    HybridSequenceState(
+        DeviceContext& ctx,
+        const HybridStateConfig& cfg,
+        MemoryTracker* tracker = nullptr);
+
+    void clear(sycl::queue& q);
+
+    const HybridStateConfig& config() const noexcept { return cfg_; }
+    std::size_t seq_len() const noexcept { return seq_len_; }
+    std::int64_t mrope_pos_delta() const noexcept { return mrope_pos_delta_; }
+    void set_mrope_pos_delta(std::int64_t delta) noexcept { mrope_pos_delta_ = delta; }
+    void set_seq_len(std::size_t len) noexcept {
+        seq_len_ = len;
+        if (token_history_.size() > len) token_history_.resize(len);
+    }
+    void advance(std::size_t delta) noexcept { seq_len_ += delta; }
+    void append_tokens(const std::int32_t* tokens, std::size_t n) {
+        token_history_.insert(token_history_.end(), tokens, tokens + n);
+    }
+    const std::vector<std::int32_t>& token_history() const noexcept { return token_history_; }
+
+    sycl::half* k_cache(std::size_t layer) noexcept;
+    sycl::half* v_cache(std::size_t layer) noexcept;
+    sycl::half* qsa_k_raw_cache(std::size_t layer) noexcept;
+    sycl::half* qsa_k_pool_cache(std::size_t layer) noexcept;
+    std::size_t qsa_max_blocks() const noexcept {
+        return (cfg_.qsa_kpool > 0) ? (cfg_.max_seq_len / cfg_.qsa_kpool) : 0;
+    }
+    float* ssm_state(std::size_t layer) noexcept;
+    float* conv_state(std::size_t layer) noexcept;
+    float* ple_conv_state() noexcept { return ple_conv_state_.valid() ? ple_conv_state_.as<float>() : nullptr; }
+
+    std::size_t kv_layer_bytes() const noexcept { return kv_layer_bytes_; }
+    std::size_t ssm_layer_bytes() const noexcept { return ssm_layer_bytes_; }
+    std::size_t conv_layer_bytes() const noexcept { return conv_layer_bytes_; }
+
+    // Copy/restore exact prefix state snapshot (for PrefixStateCache)
+    void copy_from(sycl::queue& q, const HybridSequenceState& src, std::size_t prefix_len);
+
+private:
+    HybridStateConfig cfg_;
+    std::size_t seq_len_ = 0;
+    std::int64_t mrope_pos_delta_ = 0;
+
+    // Maps global layer index -> compact index inside full_attn or ssm arrays (-1 if N/A)
+    std::vector<int> attn_layer_map_;
+    std::vector<int> ssm_layer_map_;
+
+    std::size_t kv_layer_bytes_ = 0;
+    std::size_t ssm_layer_bytes_ = 0;
+    std::size_t conv_layer_bytes_ = 0;
+
+    std::vector<UsmBuffer> k_caches_;
+    std::vector<UsmBuffer> v_caches_;
+    std::vector<UsmBuffer> qsa_k_raw_caches_;
+    std::vector<UsmBuffer> qsa_k_pool_caches_;
+    std::vector<UsmBuffer> ssm_states_;
+    std::vector<UsmBuffer> conv_states_;
+    UsmBuffer ple_conv_state_;
+    std::vector<std::int32_t> token_history_;
+};
+
+// Single-slot Prefix KV + Recurrent State Cache for coding agents (OpenCode / Pi):
+// Caches a complete GPU snapshot at a fixed prefix token sequence so repeated system/repo
+// prefixes skip prefill entirely.
+class PrefixStateCache {
+public:
+    PrefixStateCache(
+        DeviceContext& ctx,
+        const HybridStateConfig& cfg,
+        MemoryTracker* tracker = nullptr);
+
+    // Saves current state corresponding to `prefix_tokens`
+    void save(sycl::queue& q, const std::vector<std::int32_t>& prefix_tokens,
+              const HybridSequenceState& src);
+
+    // If `prompt_tokens` starts with the cached `prefix_tokens`, restores state into `dst`
+    // and returns the number of skipped tokens; otherwise returns 0.
+    std::size_t try_restore(
+        sycl::queue& q,
+        const std::vector<std::int32_t>& prompt_tokens,
+        HybridSequenceState& dst) const;
+
+    void invalidate() noexcept { cached_tokens_.clear(); }
+    std::size_t cached_len() const noexcept { return cached_tokens_.size(); }
+
+private:
+    std::vector<std::int32_t> cached_tokens_;
+    HybridSequenceState snapshot_;
+};
+
+// Lightweight GPU checkpoint ring for zero-replay speculative decoding rollback on hybrid SSM layers.
+// Stores `max_draft` intermediate SSM/Conv1D snapshots (~200 MiB USM Device for max_draft=4 on Qwen3.5-9B).
+class SpecCheckpointBuffer {
+public:
+    SpecCheckpointBuffer(
+        DeviceContext& ctx,
+        const HybridStateConfig& cfg,
+        std::size_t max_draft = 4,
+        MemoryTracker* tracker = nullptr);
+
+    std::size_t max_draft() const noexcept { return max_draft_; }
+    float* ssm_history(std::size_t layer) noexcept;
+    float* conv_history(std::size_t layer) noexcept;
+    float* ple_conv_history() noexcept { return ple_conv_history_.valid() ? ple_conv_history_.as<float>() : nullptr; }
+
+    // Restores SSM & Conv1D states captured after token `step_idx` (0 <= step_idx < max_draft)
+    // and rewinds `dst.seq_len` to `new_seq_len`.
+    void restore_step(
+        sycl::queue& q,
+        std::size_t step_idx,
+        HybridSequenceState& dst,
+        std::size_t new_seq_len) const;
+
+private:
+    HybridStateConfig cfg_;
+    std::size_t max_draft_ = 4;
+    std::vector<int> ssm_layer_map_;
+    std::size_t ssm_layer_bytes_ = 0;
+    std::size_t conv_layer_bytes_ = 0;
+    std::size_t ple_conv_bytes_ = 0;
+    std::vector<UsmBuffer> ssm_histories_;
+    std::vector<UsmBuffer> conv_histories_;
+    UsmBuffer ple_conv_history_;
+};
+
+}  // namespace iearc

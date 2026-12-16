@@ -1,0 +1,67 @@
+#pragma once
+
+#include "core/device_context.hpp"
+#include "core/memory.hpp"
+#include "model/qwen35_model.hpp"
+#include "model/tokenizer.hpp"
+#include "runtime/kv_state.hpp"
+#include "runtime/speculative.hpp"
+#include "vision/qwen_vision.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace iearc::server {
+
+struct ServerConfig {
+    std::string host = "127.0.0.1";
+    std::uint16_t port = 8080;
+    std::string model_id = "qwen3.5-9b";
+    std::size_t max_seq_len = 16384;
+    bool default_enable_thinking = true;
+    bool enable_prefix_cache = true;
+    bool enable_speculative = true;
+};
+
+struct ServerMetrics {
+    std::uint64_t total_requests = 0;
+    std::uint64_t aborted_requests = 0;
+    std::uint64_t prefix_cache_hits = 0;
+    double last_ttft_ms = 0.0;
+    double last_prefill_tps = 0.0;
+    double last_decode_tps = 0.0;
+    double last_eff_bw_gbs = 0.0;
+};
+
+class LocalOpenAIServer {
+public:
+    LocalOpenAIServer(
+        DeviceContext& ctx,
+        Qwen35Model& model,
+        const BpeTokenizer& tokenizer,
+        MemoryTracker& tracker,
+        const ServerConfig& cfg,
+        vision::QwenVisionEncoder* vision_encoder = nullptr);
+
+    // Runs blocking HTTP accept loop until `stop_flag` becomes true.
+    void run(std::atomic<bool>& stop_flag);
+
+private:
+    void warmup_gpu();
+
+    DeviceContext& ctx_;
+    Qwen35Model& model_;
+    const BpeTokenizer& tokenizer_;
+    MemoryTracker& tracker_;
+    ServerConfig cfg_;
+    vision::QwenVisionEncoder* vision_encoder_ = nullptr;
+
+    HybridSequenceState state_;
+    PrefixStateCache prefix_cache_;
+    std::unique_ptr<SpecCheckpointBuffer> spec_ckpt_;
+    ServerMetrics metrics_{};
+};
+
+}  // namespace iearc::server

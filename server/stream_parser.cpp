@@ -1,0 +1,295 @@
+#include "server/stream_parser.hpp"
+#include "model/json_min.hpp"
+#include "server/json_writer.hpp"
+
+#include <algorithm>
+#include <cctype>
+
+namespace iearc::server {
+
+namespace {
+
+constexpr std::string_view kThinkOpen = "<think>";
+constexpr std::string_view kThinkClose = "</think>";
+constexpr std::string_view kToolOpen = "<tool_call>";
+constexpr std::string_view kToolClose = "</tool_call>";
+
+// Check if a raw parameter value is a valid structured JSON value (object/array/bool/number/null)
+bool try_format_param_value_as_json(std::string_view raw, std::string& out_json) {
+    // Strip single leading/trailing newline that Qwen3.5 XML template adds around parameter values
+    if (!raw.empty() && raw.front() == '\n') raw.remove_prefix(1);
+    if (!raw.empty() && raw.back() == '\n') raw.remove_suffix(1);
+
+    // Check if trimmed raw starts like JSON object/array/boolean/null/number
+    std::size_t s = 0;
+    while (s < raw.size() && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) ++s;
+    std::size_t e = raw.size();
+    while (e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' || raw[e - 1] == '\n')) --e;
+    const std::string_view trimmed = raw.substr(s, e - s);
+
+    if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
+        try {
+            const auto parsed = json::parse(trimmed);
+            out_json = json::stringify(parsed);
+            return true;
+        } catch (...) {
+        }
+    }
+    if (trimmed == "true" || trimmed == "false" || trimmed == "null") {
+        out_json = std::string(trimmed);
+        return true;
+    }
+    // Check pure integer/float number (no leading zeros like "0123" which might be a string ID)
+    if (!trimmed.empty() && (trimmed.front() == '-' || std::isdigit(static_cast<unsigned char>(trimmed.front())))) {
+        bool valid_num = true;
+        bool has_dot = false;
+        std::size_t idx = (trimmed.front() == '-') ? 1 : 0;
+        if (idx >= trimmed.size()) valid_num = false;
+        if (valid_num && trimmed.size() - idx > 1 && trimmed[idx] == '0' && trimmed[idx + 1] != '.') {
+            valid_num = false;
+        }
+        for (; valid_num && idx < trimmed.size(); ++idx) {
+            const char c = trimmed[idx];
+            if (c == '.') {
+                if (has_dot) valid_num = false;
+                has_dot = true;
+            } else if (!std::isdigit(static_cast<unsigned char>(c))) {
+                valid_num = false;
+            }
+        }
+        if (valid_num && trimmed.back() != '.') {
+            out_json = std::string(trimmed);
+            return true;
+        }
+    }
+
+    out_json = json::escape_string(raw);
+    return true;
+}
+
+}  // namespace
+
+QwenStreamParser::QwenStreamParser(bool starts_in_thinking)
+    : state_(starts_in_thinking ? State::Thinking : State::Content) {}
+
+std::string_view QwenStreamParser::trim(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+std::size_t QwenStreamParser::partial_tag_suffix_len(std::string_view buf, std::string_view tag) {
+    const std::size_t max_len = std::min(buf.size(), tag.size() - 1);
+    for (std::size_t len = max_len; len > 0; --len) {
+        if (buf.substr(buf.size() - len) == tag.substr(0, len)) {
+            return len;
+        }
+    }
+    return 0;
+}
+
+bool QwenStreamParser::parse_tool_call_body(std::string_view body, ParsedToolCall& out, int call_index) {
+    const std::string_view trimmed = trim(body);
+    if (trimmed.empty()) return false;
+
+    out.id = "call_iearc_" + std::to_string(call_index);
+
+    // Format 1: Qwen 3.5 XML format:
+    //   <function=NAME>
+    //   <parameter=KEY>
+    //   VALUE
+    //   </parameter>
+    //   </function>
+    const std::size_t fn_pos = trimmed.find("<function=");
+    if (fn_pos != std::string_view::npos) {
+        const std::size_t name_start = fn_pos + std::string_view("<function=").size();
+        const std::size_t name_end = trimmed.find('>', name_start);
+        if (name_end == std::string_view::npos) return false;
+
+        out.name = std::string(trim(trimmed.substr(name_start, name_end - name_start)));
+        const std::size_t fn_close = trimmed.find("</function>", name_end + 1);
+        const std::string_view params_area =
+            (fn_close != std::string_view::npos)
+                ? trimmed.substr(name_end + 1, fn_close - (name_end + 1))
+                : trimmed.substr(name_end + 1);
+
+        std::string args = "{";
+        bool first_param = true;
+        std::size_t cur = 0;
+        while (cur < params_area.size()) {
+            const std::size_t p_open = params_area.find("<parameter=", cur);
+            if (p_open == std::string_view::npos) break;
+            const std::size_t pname_start = p_open + std::string_view("<parameter=").size();
+            const std::size_t pname_end = params_area.find('>', pname_start);
+            if (pname_end == std::string_view::npos) break;
+
+            const std::string_view pname = trim(params_area.substr(pname_start, pname_end - pname_start));
+            const std::size_t val_start = pname_end + 1;
+            const std::size_t p_close = params_area.find("</parameter>", val_start);
+            const std::string_view pval =
+                (p_close != std::string_view::npos)
+                    ? params_area.substr(val_start, p_close - val_start)
+                    : params_area.substr(val_start);
+
+            std::string val_json;
+            try_format_param_value_as_json(pval, val_json);
+
+            if (!first_param) args.push_back(',');
+            first_param = false;
+            args.append(json::escape_string(pname));
+            args.push_back(':');
+            args.append(val_json);
+
+            if (p_close == std::string_view::npos) break;
+            cur = p_close + std::string_view("</parameter>").size();
+        }
+        args.push_back('}');
+        out.arguments_json = std::move(args);
+        return !out.name.empty();
+    }
+
+    // Format 2: Qwen JSON format: {"name": "...", "arguments": {...}}
+    if (trimmed.front() == '{') {
+        try {
+            const json::Value v = json::parse(trimmed);
+            const auto* name_v = v.find("name");
+            if (!name_v || !name_v->is_string()) return false;
+            out.name = name_v->as_string();
+            const auto* args_v = v.find("arguments");
+            if (!args_v) {
+                out.arguments_json = "{}";
+            } else if (args_v->is_string()) {
+                out.arguments_json = args_v->as_string();
+            } else {
+                out.arguments_json = json::stringify(*args_v);
+            }
+            return !out.name.empty();
+        } catch (...) {
+            return false;
+        }
+    }
+
+    return false;
+}
+
+void QwenStreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& out_events) {
+    if (chunk.empty()) return;
+    buf_.append(chunk);
+
+    while (!buf_.empty()) {
+        if (state_ == State::Thinking) {
+            const std::size_t close_pos = buf_.find(kThinkClose);
+            if (close_pos != std::string::npos) {
+                if (close_pos > 0) {
+                    out_events.push_back(StreamEvent{
+                        StreamEventKind::ReasoningDelta, buf_.substr(0, close_pos), {}});
+                }
+                buf_.erase(0, close_pos + kThinkClose.size());
+                state_ = State::Content;
+                strip_leading_ws_after_think_ = true;
+                continue;
+            }
+            const std::size_t hold = partial_tag_suffix_len(buf_, kThinkClose);
+            const std::size_t emit_len = buf_.size() - hold;
+            if (emit_len > 0) {
+                out_events.push_back(StreamEvent{
+                    StreamEventKind::ReasoningDelta, buf_.substr(0, emit_len), {}});
+                buf_.erase(0, emit_len);
+            }
+            break;
+        }
+
+        if (state_ == State::ToolCall) {
+            const std::size_t close_pos = buf_.find(kToolClose);
+            if (close_pos != std::string::npos) {
+                tool_buf_.append(buf_, 0, close_pos);
+                buf_.erase(0, close_pos + kToolClose.size());
+
+                ParsedToolCall tc;
+                if (parse_tool_call_body(tool_buf_, tc, next_tool_index_++)) {
+                    out_events.push_back(StreamEvent{StreamEventKind::ToolCall, {}, std::move(tc)});
+                } else if (!tool_buf_.empty()) {
+                    // Fallback: emit raw text if malformed
+                    out_events.push_back(StreamEvent{StreamEventKind::ContentDelta, tool_buf_, {}});
+                }
+                tool_buf_.clear();
+                state_ = State::Content;
+                strip_leading_ws_after_think_ = true;
+                continue;
+            }
+            const std::size_t hold = partial_tag_suffix_len(buf_, kToolClose);
+            const std::size_t take_len = buf_.size() - hold;
+            if (take_len > 0) {
+                tool_buf_.append(buf_, 0, take_len);
+                buf_.erase(0, take_len);
+            }
+            break;
+        }
+
+        // State::Content
+        if (strip_leading_ws_after_think_) {
+            std::size_t ws = 0;
+            while (ws < buf_.size() && (buf_[ws] == '\n' || buf_[ws] == '\r')) ++ws;
+            if (ws > 0) buf_.erase(0, ws);
+            if (buf_.empty()) break;
+            strip_leading_ws_after_think_ = false;
+        }
+
+        const std::size_t t_pos = buf_.find(kThinkOpen);
+        const std::size_t tc_pos = buf_.find(kToolOpen);
+        const std::size_t next_tag = std::min(t_pos, tc_pos);
+
+        if (next_tag != std::string::npos) {
+            if (next_tag > 0) {
+                out_events.push_back(StreamEvent{
+                    StreamEventKind::ContentDelta, buf_.substr(0, next_tag), {}});
+            }
+            if (next_tag == t_pos) {
+                buf_.erase(0, next_tag + kThinkOpen.size());
+                state_ = State::Thinking;
+            } else {
+                buf_.erase(0, next_tag + kToolOpen.size());
+                tool_buf_.clear();
+                state_ = State::ToolCall;
+            }
+            continue;
+        }
+
+        const std::size_t hold = std::max(
+            partial_tag_suffix_len(buf_, kThinkOpen),
+            partial_tag_suffix_len(buf_, kToolOpen));
+        const std::size_t emit_len = buf_.size() - hold;
+        if (emit_len > 0) {
+            out_events.push_back(StreamEvent{
+                StreamEventKind::ContentDelta, buf_.substr(0, emit_len), {}});
+            buf_.erase(0, emit_len);
+        }
+        break;
+    }
+}
+
+void QwenStreamParser::finish(std::vector<StreamEvent>& out_events) {
+    if (state_ == State::ToolCall) {
+        tool_buf_.append(buf_);
+        buf_.clear();
+        ParsedToolCall tc;
+        if (parse_tool_call_body(tool_buf_, tc, next_tool_index_++)) {
+            out_events.push_back(StreamEvent{StreamEventKind::ToolCall, {}, std::move(tc)});
+        } else if (!tool_buf_.empty()) {
+            out_events.push_back(StreamEvent{StreamEventKind::ContentDelta, tool_buf_, {}});
+        }
+        tool_buf_.clear();
+    } else if (!buf_.empty()) {
+        out_events.push_back(StreamEvent{
+            state_ == State::Thinking ? StreamEventKind::ReasoningDelta : StreamEventKind::ContentDelta,
+            buf_,
+            {}});
+        buf_.clear();
+    }
+}
+
+}  // namespace iearc::server

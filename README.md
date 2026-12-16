@@ -1,0 +1,208 @@
+# InferenceEngineARC (`iearc_server`)
+
+**English** | **[Italiano](README.it.md)**
+
+A minimal, modular, high-performance **C++20 / SYCL (Intel oneAPI)** LLM inference engine and local OpenAI-compatible HTTP/SSE server built from scratch for **Intel Arc Xe2 / Panther Lake integrated GPUs** with unified memory, optimized for the **Qwen 3.5** and **Qwen 4 (`qwen4exp`)** model families and local coding agents (**OpenCode** & **Pi Coding Agent**).
+
+---
+
+## Key Features
+
+- **Native Intel Arc SYCL Kernels (Level Zero + AOT `ptl-h`)**
+  - Hardware **XMX / DPAS (`joint_matrix`)** prefill GEMM (`Q4_ARC_G32`, `Q4_ARC_G128`, `Q8_ARC_G32`).
+  - Coalesced **SIMD16** decode GEMV + small-batch (`M = 2..8`) speculative verification GEMV reading weights from DRAM once.
+  - Fused SLM kernels: `RMSNorm + Q4 GEMV`, `RMSNorm + Dual Gate/Up + SwiGLU`, `Per-Head RMSNorm + Partial NeoX / 3D IMRoPE + FP16 KV Cache Write`, **Head-Sharing Split-KV FlashDecoding** (`M = 1`), and fused **Gated DeltaNet** (`128×128` recurrent state in Xe2 GRF registers).
+  - Every GPU kernel is verified against an FP32 CPU reference via **CTest (`10/10` test suites)**.
+- **Full Qwen 4 (`qwen4exp`) & Qwen 3.5 Support**
+  - **4-stream mHC Hyper-Connections** (`hc=4, low_rank=256`).
+  - **Zero-VRAM PLE / Engram sidecar** (`model/ple_sidecar.*`): Win32 `mmap` + `PrefetchVirtualMemory()` parallel NVMe prefetch over `10.7 GiB` `IQ4_NL` n-gram tables with `0 B` GPU VRAM overhead.
+  - **QSA Sparse Attention Indexer (`top_k = 2048`, `kpool = 4`)**: 4-head ReLU Lightning Indexer + zero-UB 4-pass 8-bit SLM radix-select + sparse Split-KV FlashDecoding for long contexts (`> 2048` up to `16K+`), with zero-overhead dense fast path below `2048`.
+  - **Zero-WDDM-VRAM Hybrid MoE (`256×8`)**: Keeps up to `~15 GiB` of weights in USM Device memory (strictly respecting Windows WDDM's `16.39 GiB` GPU residency cap on 32 GB laptops), spilling `token_embd` and overflow MoE layers to zero-copy `mmap` executed by a persistent spin-wait AVX2 CPU thread pool.
+- **Mixed-Precision `.q4arc` Offline Packer (`tools/packer/gguf_to_q4arc.py`)**
+  - 64-byte aligned Structure-of-Arrays (SoA) binary format with embedded tokenizer.
+  - **`q4_g128_hq` mode** (recommended for `UD-Q4_K_XL` MoE models): `token_embd` in `FP16` mmap (`0 B` VRAM), all sensitive non-MoE layers (`hc_*`, DeltaNet, Full Attention, Shared Experts, PLE, Indexer, LM Head) in lossless 8-bit **`Q8_ARC_G32`** (`~0.2%` rel. L2 error), and 256 routed MoE experts in **`Q4_ARC_G128`**.
+  - Supports GGUF `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `IQ4_NL`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`.
+- **Multimodal Vision (`vision/` for `mmproj-F16.gguf`)**
+  - Windows WIC PNG/JPEG/BMP/GIF/WebP decoder (zero external image dependencies).
+  - Zero-permanent-VRAM `mmap` ViT encoder streaming 27 ViT layers + `qwen3vl_merger` through a single reusable `40.5 MiB` GPU staging buffer + exact **3D Interleaved M-RoPE (`pos_t, pos_h, pos_w`)**.
+  - Full OpenAI `image_url` (`data:image/...;base64,...` and `file://`) support in `/v1/chat/completions`.
+- **Local OpenAI-Compatible Server for OpenCode & Pi Coding Agent**
+  - Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE & non-streaming).
+  - Incremental parser separating `content`, `reasoning_content` (`<think>...</think>`), and XML `<tool_call>` function calls.
+  - **GPU `PrefixStateCache`** (snapshots KV + DeltaNet + PLE + QSA states for instant multi-turn coding agent prefills).
+  - **Lossless N-Gram Prompt-Lookup Speculative Decoding** with full recurrent/PLE checkpoint rollback.
+  - Cooperative client disconnect / abort detection.
+
+---
+
+## Verified Benchmarks (Intel Arc B390 / Core Ultra X7 358H / 32 GB Unified RAM)
+
+| Model | Quantization | Prefill | Decode (Standard) | Decode (Speculative) | Peak USM |
+|---|---|---:|---:|---:|---:|
+| `Qwen3.5-9B` | `Q4_ARC_G32` | — | **31.49 tok/s** | — | 5.2 GiB |
+| `Qwen3.5-35B-A3B` (MoE 256×8) | `Q4_ARC_G128` | 180.4 tok/s | **36.95 tok/s** | **44.15 tok/s** | 15.34 GiB |
+| `Qwen4-35B-A3B` (`qwen4exp` + PLE + QSA) | `q4_g128` | 151.3 tok/s | **33.14 tok/s** | **46.30 tok/s** | 15.56 GiB |
+| `Qwen4-35B-A3B` (`qwen4exp` + PLE + QSA) | **`q4_g128_hq`** (`Q8_ARC_G32` sensitive) | ~145 tok/s | **~25–29 tok/s** | **~35–42 tok/s** | 14.75 GiB |
+
+---
+
+## Repository Structure
+
+```text
+core/        DeviceContext (Level Zero), USM allocator, MemoryTracker, TensorView (Q4/Q8/FP16/F32)
+kernels/     SYCL GPU kernels (XMX/DPAS GEMM, SIMD16 GEMV, GQA/QSA FlashDecoding, DeltaNet, MoE, Qwen4 mHC/PLE) + CPU FP32 ref
+model/       .q4arc mmap loader, GPT-2 BPE tokenizer, PLE sidecar mmap reader, Qwen 3.5 / Qwen 4 hybrid graph
+vision/      mmproj-F16.gguf streaming ViT encoder (WIC image decoder, 2D Vision RoPE, bidirectional attn, qwen3vl_merger)
+runtime/     HybridSequenceState (KV + DeltaNet + PLE + QSA), PrefixStateCache, SpecCheckpointBuffer, N-Gram drafter, Sampler
+server/      Lightweight WinSock HTTP/SSE OpenAI server, Qwen 3.5/4 ChatML & tool template, incremental stream parser
+cli/         iearc_cli (benchmark/CLI + --image), iearc_server (OpenAI API server), sycl_device_check
+tools/       Offline GGUF -> .q4arc packer (gguf_to_q4arc.py, iq_tables.py)
+tests/       10 CTest GPU-vs-CPU FP32 numerical verification suites
+scripts/     1-click Windows server launchers
+```
+
+---
+
+## Prerequisites (Windows)
+
+- **GPU**: Intel Arc (Xe2 / Panther Lake / Lunar Lake / Battlemage) with up-to-date Intel Graphics Driver (Level Zero).
+- **Build tools**:
+  - Visual Studio 2022 / 2026 C++ Desktop workload (`vcvars64.bat`)
+  - **Intel oneAPI Base Toolkit** (`icx` / `icpx` DPC++ compiler & Level Zero runtime)
+  - CMake ≥ 3.25 & Ninja
+- **Offline packer**: Python 3.10+ with `numpy` (or `uv`).
+
+---
+
+## Build & Test
+
+Initialize Visual Studio + oneAPI in a `cmd.exe` shell:
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+```
+
+### 1. Release Build & Unit Tests (CTest 10/10)
+```bat
+cmake --preset windows-sycl-release
+cmake --build --preset windows-sycl-release
+ctest --test-dir build\windows-sycl-release --output-on-failure
+```
+
+### 2. AOT Native Build for Intel Arc B390 (`ptl-h` — Recommended for Production)
+Eliminates cold Level Zero JIT compilation and enables full hardware optimizations:
+```bat
+cmake --preset windows-sycl-release-aot
+cmake --build --preset windows-sycl-release-aot --target iearc_cli iearc_server
+```
+*(To target a different Intel Arc GPU, adjust `-device ptl-h` in `CMakePresets.json`.)*
+
+---
+
+## Converting Models from GGUF to `.q4arc`
+
+### Qwen4-35B-A3B (`UD-Q4_K_XL` — Recommended Mixed-Precision HQ)
+Download `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`, `00002-of-00002.gguf` (PLE sidecar), and optionally `mmproj-F16.gguf` (Vision), then pack split 1:
+```bat
+uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
+  --input path\to\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf ^
+  --output models\qwen4-35b-a3b.q4arc ^
+  --mode q4_g128_hq ^
+  --skip-mtp
+```
+*(Split `00002-of-00002.gguf` is mounted directly via zero-VRAM `--ple-gguf` at runtime — no packing required!)*
+
+### Qwen3.5-35B-A3B or Qwen3.5-9B
+```bat
+uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
+  --input path\to\Qwen3.5-35B-A3B-Q4_K_M.gguf ^
+  --output models\qwen35-35b-a3b.q4arc ^
+  --mode q4_g128
+```
+
+---
+
+## Running the Server & CLI
+
+### Start Local OpenAI Server (1-Click)
+```bat
+scripts\start_qwen4_server.bat
+```
+Or manually:
+```bat
+build\windows-sycl-release-aot\iearc_server.exe ^
+  --model models\qwen4-35b-a3b.q4arc ^
+  --ple-gguf path\to\Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf ^
+  --mmproj path\to\mmproj-F16.gguf ^
+  --model-id qwen4-35b-a3b ^
+  --host 127.0.0.1 --port 8080 --max-seq 16384 --chunk 128
+```
+
+### Quick CLI & Multimodal Vision Test
+```bat
+build\windows-sycl-release-aot\iearc_cli.exe ^
+  --model models\qwen4-35b-a3b.q4arc ^
+  --ple-gguf path\to\Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf ^
+  --mmproj path\to\mmproj-F16.gguf ^
+  --image screenshot.png ^
+  --prompt "Describe the contents of this screenshot." ^
+  --speculative
+```
+
+---
+
+## Connecting OpenCode & Pi Coding Agent
+
+### OpenCode (`~/.config/opencode/opencode.json`)
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "iearc": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "InferenceEngineARC (Intel Arc B390)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "iearc-local"
+      },
+      "models": {
+        "qwen4-35b-a3b": {
+          "name": "Qwen4-35B-A3B (Intel Arc SYCL)",
+          "limit": { "context": 16384, "output": 4096 }
+        }
+      }
+    }
+  }
+}
+```
+
+### Pi Coding Agent (`~/.pi/agent/models.json`)
+```json
+{
+  "providers": {
+    "iearc": {
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "iearc-local",
+      "models": [
+        {
+          "id": "qwen4-35b-a3b",
+          "name": "Qwen4-35B-A3B (InferenceEngineARC SYCL)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 16384,
+          "maxTokens": 4096
+        }
+      ]
+    }
+  }
+}
+```
+Launch Pi with: `pi --provider iearc --model qwen4-35b-a3b`
+
+---
+
+## License
+
+MIT

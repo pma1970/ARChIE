@@ -1,0 +1,59 @@
+#pragma once
+
+#include "model/q4arc_loader.hpp"
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace iearc {
+
+class BpeTokenizer {
+public:
+    BpeTokenizer() = default;
+
+    // Loads GPT-2 byte-level BPE vocab & merges from the embedded `__tokenizer.json` tensor.
+    static BpeTokenizer from_q4arc(const Q4ArcFile& file);
+    static BpeTokenizer from_json(std::string_view tokenizer_json);
+
+    std::vector<std::int32_t> encode(std::string_view text, bool parse_special = true) const;
+    std::string decode(const std::vector<std::int32_t>& ids, bool skip_special = false) const;
+    std::string decode_token(std::int32_t id, bool skip_special = false) const;
+
+    // Formats a standard Qwen ChatML prompt (optional thinking mode prefix).
+    static std::string format_qwen_chat(
+        std::string_view system_prompt,
+        std::string_view user_prompt,
+        bool enable_thinking = true,
+        bool is_qwen4 = false);
+
+    std::size_t vocab_size() const noexcept { return id_to_token_.size(); }
+    std::int32_t eos_token_id() const noexcept { return eos_token_id_; }
+    std::int32_t pad_token_id() const noexcept { return pad_token_id_; }
+    bool is_eos(std::int32_t id) const noexcept;
+
+private:
+    void init_byte_maps();
+    void encode_bpe_piece(std::string_view raw_utf8, std::vector<std::int32_t>& out) const;
+    std::string bytes_to_bpe_str(std::string_view raw_bytes) const;
+    std::string bpe_str_to_bytes(std::string_view bpe_str) const;
+
+    std::vector<std::string> id_to_token_;
+    std::vector<std::int32_t> token_types_;
+    std::unordered_map<std::string, std::int32_t> token_to_id_;
+    std::unordered_map<std::string, std::int32_t> merge_ranks_;
+
+    // Sorted longest-first special tokens for exact greedy matching
+    std::vector<std::pair<std::string, std::int32_t>> special_tokens_;
+
+    std::int32_t eos_token_id_ = 248046;
+    std::int32_t pad_token_id_ = 248044;
+    std::int32_t im_end_token_id_ = -1;
+
+    std::string byte_to_unicode_[256];
+    std::unordered_map<std::string, std::uint8_t> unicode_to_byte_;
+};
+
+}  // namespace iearc

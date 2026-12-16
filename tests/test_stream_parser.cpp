@@ -1,0 +1,94 @@
+#include "server/stream_parser.hpp"
+#include "model/json_min.hpp"
+
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+#define REQUIRE(cond, msg)                                                          \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            std::cerr << "[FAIL] " << msg << " (at " << __FILE__ << ":" << __LINE__ \
+                      << ")\n";                                                     \
+            return 1;                                                               \
+        }                                                                           \
+    } while (0)
+
+}  // namespace
+
+int main() {
+    // 1. Byte-by-byte streaming of thinking + content (with C++ <vector>!) + Qwen3.5 XML tool_call
+    {
+        const std::string raw =
+            "Let me inspect the file first.\n</think>\n\n"
+            "I will read `#include <vector>` from main.cpp.\n"
+            "<tool_call>\n"
+            "<function=read_file>\n"
+            "<parameter=path>\n"
+            "src/main.cpp\n"
+            "</parameter>\n"
+            "<parameter=limit>\n"
+            "50\n"
+            "</parameter>\n"
+            "<parameter=snippet>\n"
+            "line 1\nline 2\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>";
+
+        iearc::server::QwenStreamParser parser(/*starts_in_thinking=*/true);
+        std::vector<iearc::server::StreamEvent> events;
+        for (char c : raw) {
+            parser.feed(std::string_view(&c, 1), events);
+        }
+        parser.finish(events);
+
+        std::string reasoning, content;
+        std::vector<iearc::server::ParsedToolCall> tools;
+        for (const auto& ev : events) {
+            if (ev.kind == iearc::server::StreamEventKind::ReasoningDelta) reasoning += ev.text;
+            else if (ev.kind == iearc::server::StreamEventKind::ContentDelta) content += ev.text;
+            else if (ev.kind == iearc::server::StreamEventKind::ToolCall) tools.push_back(ev.tool_call);
+        }
+
+        REQUIRE(reasoning == "Let me inspect the file first.\n", "Unexpected reasoning: '" + reasoning + "'");
+        REQUIRE(content.find("#include <vector>") != std::string::npos, "C++ angle brackets corrupted");
+        REQUIRE(tools.size() == 1, "Expected 1 XML tool call");
+        REQUIRE(tools[0].name == "read_file", "Unexpected tool name: " + tools[0].name);
+
+        const auto args = iearc::json::parse(tools[0].arguments_json);
+        REQUIRE(args.find("path")->as_string() == "src/main.cpp", "Unexpected path arg");
+        REQUIRE(args.find("limit")->as_int() == 50, "Expected numeric limit=50");
+        REQUIRE(args.find("snippet")->as_string() == "line 1\nline 2", "Unexpected multiline snippet");
+        std::cout << "[PASS] test_stream_parser_xml_byte_by_byte\n";
+    }
+
+    // 2. JSON fallback tool_call + multiple calls
+    {
+        const std::string raw =
+            "<think>plan</think>\n"
+            "<tool_call>{\"name\":\"run_cmd\",\"arguments\":{\"cmd\":\"git status\"}}</tool_call>\n"
+            "<tool_call>{\"name\":\"list_dir\",\"arguments\":{\"path\":\".\"}}</tool_call>";
+
+        iearc::server::QwenStreamParser parser(/*starts_in_thinking=*/false);
+        std::vector<iearc::server::StreamEvent> events;
+        parser.feed(raw, events);
+        parser.finish(events);
+
+        std::string reasoning;
+        std::vector<iearc::server::ParsedToolCall> tools;
+        for (const auto& ev : events) {
+            if (ev.kind == iearc::server::StreamEventKind::ReasoningDelta) reasoning += ev.text;
+            else if (ev.kind == iearc::server::StreamEventKind::ToolCall) tools.push_back(ev.tool_call);
+        }
+        REQUIRE(reasoning == "plan", "JSON test reasoning mismatch");
+        REQUIRE(tools.size() == 2, "Expected 2 JSON tool calls");
+        REQUIRE(tools[0].name == "run_cmd" && tools[1].name == "list_dir", "Tool names mismatch");
+        std::cout << "[PASS] test_stream_parser_json_multi\n";
+    }
+
+    std::cout << "ALL PHASE-5 STREAM PARSER TESTS PASSED.\n";
+    return 0;
+}

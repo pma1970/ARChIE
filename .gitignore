@@ -1,0 +1,34 @@
+# Build directories
+/build/
+/out/
+CMakeUserPresets.json
+
+# IDE / OS
+/.vs/
+/.vscode/
+*.user
+*.suo
+*.sln.docstates
+.DS_Store
+Thumbs.db
+
+# Model weights & large binaries
+*.gguf
+*.q4arc
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# Python tools
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Logs & profiling dumps
+*.log
+*.json.prof
+*.etrace

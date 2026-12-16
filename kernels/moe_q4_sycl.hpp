@@ -1,0 +1,80 @@
+#pragma once
+
+#include "core/tensor.hpp"
+
+#include <sycl/sycl.hpp>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace iearc::kernels {
+
+// MoE Top-K Router on GPU:
+//   logits = x_norm @ gate_w^T  [M, n_experts] (gate_w is F32 [n_experts, hidden])
+//   probs  = softmax(logits)
+//   Selects top_k experts per token and renormalizes their weights to sum to 1.0.
+//   Optional `router_logits_scratch` ([M, n_experts] floats) enables multi-WG parallel projection
+//   across all 12 Xe-cores (~5x faster router!).
+sycl::event moe_router_topk_f32(
+    sycl::queue& q,
+    const float* x_norm,
+    const float* gate_w,
+    std::int32_t* topk_ids,    // [M, top_k]
+    float* topk_weights,       // [M, top_k]
+    std::size_t M,
+    std::size_t hidden_size,
+    std::size_t n_experts,
+    std::size_t top_k,
+    bool norm_topk_prob = true,
+    float* router_logits_scratch = nullptr);
+
+// Fused MoE Expert Gate + Up + SwiGLU over 3D Q4_ARC expert tensors:
+//   W_gate_exps: [n_experts, moe_inter, hidden_size] (Q4_ARC_G32 or Q4_ARC_G128)
+//   W_up_exps:   [n_experts, moe_inter, hidden_size] (matching Q4_ARC dtype)
+//   x_norm:      [M, hidden_size] (FP32)
+//   topk_ids:    [M, top_k] (int32)
+//   out_mid:     [M, top_k, moe_inter] (FP32) = silu(W_gate[e] @ x) * (W_up[e] @ x)
+sycl::event moe_gate_up_swiglu_q4_arc_f32(
+    sycl::queue& q,
+    const float* x_norm,
+    const TensorView& W_gate_exps,
+    const TensorView& W_up_exps,
+    const std::int32_t* topk_ids,
+    float* out_mid,
+    std::size_t M,
+    std::size_t top_k,
+    std::size_t moe_inter,
+    std::size_t hidden_size);
+
+// Fused MoE Expert Down projection + weighted sum over top_k experts + residual add:
+//   W_down_exps:  [n_experts, hidden_size, moe_inter] (Q4_ARC_G32 or Q4_ARC_G128)
+//   mid:          [M, top_k, moe_inter] (FP32)
+//   topk_ids:     [M, top_k]
+//   topk_weights: [M, top_k]
+//   out:          [M, hidden_size] = residual + sum_{k=0..top_k-1} topk_weights[m,k] * (W_down[e] @ mid[m,k])
+sycl::event moe_down_accumulate_q4_arc_f32(
+    sycl::queue& q,
+    const float* mid,
+    const TensorView& W_down_exps,
+    const std::int32_t* topk_ids,
+    const float* topk_weights,
+    float* out,
+    std::size_t M,
+    std::size_t top_k,
+    std::size_t hidden_size,
+    std::size_t moe_inter,
+    const float* residual = nullptr);
+
+// Shared-expert sigmoid scalar gate + accumulate into `out`:
+//   gate_scalar[m] = sigmoid(dot(x_norm[m], shexp_gate_inp))
+//   out[m, i]     += gate_scalar[m] * shexp_out[m, i]
+sycl::event moe_add_gated_shared_expert_f32(
+    sycl::queue& q,
+    const float* x_norm,
+    const float* shexp_gate_inp,  // [hidden_size] F32
+    const float* shexp_out,       // [M, hidden_size] FP32
+    float* out,                   // [M, hidden_size] FP32 (accumulated in-place)
+    std::size_t M,
+    std::size_t hidden_size);
+
+}  // namespace iearc::kernels

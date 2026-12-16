@@ -1,0 +1,308 @@
+#pragma once
+
+#include "core/device_context.hpp"
+#include "core/memory.hpp"
+#include "core/tensor.hpp"
+#include "kernels/attention_sycl.hpp"
+#include "model/ple_sidecar.hpp"
+#include "model/q4arc_loader.hpp"
+#include "runtime/kv_state.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace iearc {
+
+struct Qwen35Config {
+    std::string architecture;
+    std::string model_name;
+    std::size_t vocab_size = 248320;
+    std::size_t n_layers = 32;
+    std::size_t hidden_size = 4096;
+    std::size_t intermediate_size = 12288;
+    std::size_t context_length = 262144;
+
+    // Full Attention (GQA + output gate + partial RoPE)
+    std::size_t full_attention_interval = 4;
+    std::size_t n_q_heads = 16;
+    std::size_t n_kv_heads = 4;
+    std::size_t attn_head_dim = 256;
+    std::size_t rope_dim = 64;
+    float rope_freq_base = 10000000.0f;
+    float rms_eps = 1e-6f;
+
+    // Gated DeltaNet / SSM
+    std::size_t ssm_conv_kernel = 4;
+    std::size_t ssm_state_size = 128;     // head_dim for Q/K/V in DeltaNet
+    std::size_t ssm_group_count = 16;     // n_qk_heads
+    std::size_t ssm_time_step_rank = 32;  // n_v_heads
+    std::size_t ssm_inner_size = 4096;    // n_v_heads * state_size
+
+    // Mixture-of-Experts (0 = dense Qwen3.5, >0 = Qwen3.5-MoE / Qwen4-MoE)
+    std::size_t expert_count = 0;
+    std::size_t expert_used_count = 0;
+    std::size_t expert_ffn_size = 0;
+    std::size_t shared_expert_ffn_size = 0;
+
+    // Qwen4 (qwen4exp) Hyper-Connections (mHC) + Per-Layer Embeddings (PLE / Engram) + QSA Sparse Attention
+    std::size_t hc_mult = 0;       // 0 = Qwen3.5 single stream, 4 = Qwen4 4-stream mHC
+    std::size_t hc_low_rank = 0;   // 256 for Qwen4-35B-A3B
+    bool has_ple = false;
+    PleHashConfig ple{};
+    std::size_t qsa_kpool = 0;        // 4 for Qwen4-35B-A3B (0 = dense GQA)
+    std::size_t qsa_idx_heads = 0;    // 4
+    std::size_t qsa_idx_dim = 0;      // 128
+    std::size_t qsa_top_k = 0;        // 2048 -> 512 pooled blocks
+
+    bool is_moe() const noexcept { return expert_count > 0; }
+    bool is_qwen4() const noexcept { return hc_mult > 1; }
+    bool has_qsa() const noexcept { return qsa_kpool > 0 && qsa_idx_heads > 0 && qsa_idx_dim > 0 && qsa_top_k > 0; }
+
+    bool is_full_attention_layer(std::size_t layer) const noexcept {
+        return ((layer + 1) % full_attention_interval) == 0;
+    }
+
+    HybridStateConfig to_state_config(std::size_t max_seq_len) const noexcept {
+        HybridStateConfig sc;
+        sc.n_layers = n_layers;
+        sc.full_attention_interval = full_attention_interval;
+        sc.max_seq_len = max_seq_len;
+        sc.n_kv_heads = n_kv_heads;
+        sc.attn_head_dim = attn_head_dim;
+        sc.ssm_n_v_heads = ssm_time_step_rank;
+        sc.ssm_head_dim = ssm_state_size;
+        sc.ssm_conv_channels = 2 * ssm_group_count * ssm_state_size + ssm_inner_size;
+        sc.ssm_conv_kernel = ssm_conv_kernel;
+        if (has_ple && hc_mult > 0) {
+            sc.ple_conv_channels = hc_mult * hidden_size;
+            sc.ple_conv_hist = (ple.conv_kernel - 1) * ple.ngram_size;
+        }
+        if (has_qsa()) {
+            sc.qsa_kpool = qsa_kpool;
+            sc.qsa_idx_dim = qsa_idx_dim;
+        }
+        return sc;
+    }
+};
+
+class Qwen35Model {
+public:
+    Qwen35Model(
+        DeviceContext& ctx,
+        const Q4ArcFile& file,
+        std::size_t max_prefill_chunk = 128,
+        AllocKind weight_alloc_kind = AllocKind::Device,
+        MemoryTracker* tracker = nullptr,
+        const std::string& ple_gguf_path = "",
+        std::uint64_t device_headroom_bytes = 1200ULL * 1024 * 1024);
+    ~Qwen35Model();
+
+    const Qwen35Config& config() const noexcept { return cfg_; }
+    std::uint64_t weight_bytes() const noexcept { return weight_bytes_; }
+    std::uint64_t active_weight_bytes() const noexcept { return active_weight_bytes_; }
+    std::size_t max_prefill_chunk() const noexcept { return max_prefill_chunk_; }
+
+    // Runs a chunked prefill or single-token decode forward pass and returns a host-readable
+    // pointer to the last token's logits [vocab_size] (zero-copy USM Shared buffer).
+    const float* forward(
+        const std::int32_t* token_ids,
+        std::size_t n_tokens,
+        HybridSequenceState& state);
+
+    // Multimodal chunked prefill: tokens where `is_custom_mask[t] != 0` inject
+    // `custom_embd_override + t * hidden_size` directly in place of `token_embd[token_ids[t]]`
+    // (while `token_ids[t]` still drives Qwen4 PLE hashing, e.g. 248056 = <|image_pad|>).
+    // Optional `mrope_pos_override` provides [n_tokens, 3] (t, h, w) 3D IMRoPE coordinates.
+    const float* forward_multimodal(
+        const std::int32_t* token_ids,
+        const float* custom_embd_override,
+        const std::uint8_t* is_custom_mask,
+        std::size_t n_tokens,
+        HybridSequenceState& state,
+        const std::int32_t* mrope_pos_override = nullptr);
+
+    // Speculative verification forward pass (1 <= n_tokens <= kMaxVerifyTokens):
+    // Evaluates all `n_tokens` in ONE batched pass (reading weights once!), records optional
+    // per-token SSM/Conv1D checkpoints in `checkpoints`, and returns host-readable logits
+    // of shape [n_tokens, vocab_size].
+    static constexpr std::size_t kMaxVerifyTokens = 5;  // 1 current + up to 4 draft tokens
+    const float* forward_verify(
+        const std::int32_t* token_ids,
+        std::size_t n_tokens,
+        HybridSequenceState& state,
+        SpecCheckpointBuffer* checkpoints = nullptr);
+
+private:
+    struct LayerWeights {
+        bool is_full_attn = false;
+        bool moe_mmap_backed = false;  // true if 3D MoE experts stay in zero-copy mmap (0 WDDM VRAM!)
+
+        // Shared norms & Dense FFN (when !is_moe)
+        TensorView attn_norm;
+        TensorView post_attn_norm;
+        TensorView ffn_gate;
+        TensorView ffn_up;
+        TensorView ffn_down;
+
+        // MoE FFN (when is_moe)
+        TensorView ffn_gate_inp;        // [n_experts, hidden] F32 router
+        TensorView ffn_gate_exps;       // [n_experts, moe_inter, hidden] Q4_ARC
+        TensorView ffn_up_exps;         // [n_experts, moe_inter, hidden] Q4_ARC
+        TensorView ffn_down_exps;       // [n_experts, hidden, moe_inter] Q4_ARC
+        TensorView ffn_gate_inp_shexp;  // [hidden] F32 shared expert sigmoid gate
+        TensorView ffn_gate_shexp;      // [shexp_inter, hidden] Q4_ARC
+        TensorView ffn_up_shexp;        // [shexp_inter, hidden] Q4_ARC
+        TensorView ffn_down_shexp;      // [hidden, shexp_inter] Q4_ARC
+
+        // Full GQA Attention weights
+        TensorView attn_q;       // [n_q_heads * 2 * head_dim, hidden_size]
+        TensorView attn_k;       // [n_kv_heads * head_dim, hidden_size]
+        TensorView attn_v;       // [n_kv_heads * head_dim, hidden_size]
+        TensorView attn_q_norm;  // [head_dim]
+        TensorView attn_k_norm;  // [head_dim]
+        TensorView attn_output;  // [hidden_size, n_q_heads * head_dim]
+        // Optional Qwen4 QSA Sparse Attention Indexer weights (on full-attn layers)
+        TensorView indexer_q_proj;  // [qsa_idx_heads * qsa_idx_dim, hidden_size]
+        TensorView indexer_k_proj;  // [qsa_idx_dim, hidden_size]
+        TensorView indexer_q_norm;  // [qsa_idx_dim] F32
+        TensorView indexer_k_norm;  // [qsa_idx_dim] F32
+
+        // Gated DeltaNet / SSM weights
+        TensorView attn_qkv;       // [8192, hidden_size] (Qwen3.5)
+        TensorView attn_gate;      // [4096, hidden_size] (Qwen3.5)
+        TensorView attn_qkv_gate;  // [12288, hidden_size] (Qwen4 fused)
+        TensorView ssm_conv1d;     // [8192, 4]
+        TensorView ssm_a;          // [32]
+        TensorView ssm_dt_bias;    // [32]
+        TensorView ssm_alpha;      // [32, hidden_size] (Qwen3.5)
+        TensorView ssm_beta;       // [32, hidden_size] (Qwen3.5)
+        TensorView ssm_beta_alpha; // [64, hidden_size] (Qwen4 fused [beta|alpha])
+        TensorView ssm_norm;       // [128]
+        TensorView ssm_out;        // [hidden_size, 4096]
+
+        // Qwen4 mHC 4-stream Hyper-Connection weights
+        TensorView hc_attn_norm;         // [hc * hidden] F32
+        TensorView hc_attn_down_inject;  // [low_rank + hc, hc * hidden]
+        TensorView hc_attn_up;           // [hc * hidden, low_rank]
+        TensorView hc_ffn_norm;          // [hc * hidden] F32
+        TensorView hc_ffn_down_inject;   // [low_rank + hc, hc * hidden]
+        TensorView hc_ffn_up;            // [hc * hidden, low_rank]
+
+        // Qwen4 PLE / Engram block (only on ple_layer, e.g. blk.1)
+        bool has_ple = false;
+        TensorView ple_key;        // [hc * hidden, hidden]
+        TensorView ple_value;      // [hidden, hidden]
+        TensorView ple_norm_key;   // [hc * hidden] F32
+        TensorView ple_norm_query; // [hc * hidden] F32
+        TensorView ple_norm_conv;  // [hc * hidden] F32
+        TensorView ple_conv1d;     // [hc * hidden, 4] F32
+    };
+
+    static Qwen35Config parse_config(const Q4ArcFile& file);
+    void load_tensor(
+        const Q4ArcFile& file,
+        const std::string& name,
+        TensorView& dst,
+        AllocKind preferred_kind,
+        MemoryTracker* tracker,
+        bool is_moe_expert_tensor = false);
+    void forward_chunk(
+        const std::int32_t* token_ids,
+        std::size_t n_tokens,
+        HybridSequenceState& state,
+        bool compute_logits,
+        bool all_token_logits = false,
+        SpecCheckpointBuffer* checkpoints = nullptr,
+        const float* custom_embd_override = nullptr,
+        const std::uint8_t* is_custom_mask = nullptr,
+        const std::int32_t* mrope_pos_override = nullptr);
+
+    DeviceContext& ctx_;
+    Qwen35Config cfg_;
+    std::size_t max_prefill_chunk_ = 128;
+    std::uint64_t weight_bytes_ = 0;
+    std::uint64_t active_weight_bytes_ = 0;
+    std::uint64_t device_weight_bytes_ = 0;
+    std::uint64_t mmap_weight_bytes_ = 0;
+    std::uint64_t device_weight_budget_ = 0;
+    bool token_embd_mmap_ = false;
+    bool has_mmap_moe_ = false;
+    std::size_t mmap_moe_layers_ = 0;
+
+    // Owning USM buffers for all weights
+    std::vector<UsmBuffer> weight_buffers_;
+    TensorView token_embd_;
+    TensorView output_norm_;
+    TensorView output_w_;
+    // Qwen4 final Hyper-Connection head (replaces output_norm_)
+    TensorView output_hc_norm_;
+    TensorView output_hc_down_;
+    TensorView output_hc_up_;
+    PleSidecarTable ple_sidecar_;
+    std::vector<LayerWeights> layers_;
+
+    // Pre-allocated zero-alloc activation scratch buffers (USM Device + Shared for I/O)
+    UsmBuffer tok_ids_buf_;     // Shared [max_prefill_chunk] int32
+    UsmBuffer pos_buf_;         // Shared [max_prefill_chunk] int32
+    UsmBuffer mrope_pos_buf_;   // Shared [max_prefill_chunk * 3] int32 (optional 3D IMRoPE t,h,w)
+    UsmBuffer embd_host_buf_;   // Shared [max_prefill_chunk, hidden] for zero-VRAM mmap token_embd
+    UsmBuffer x_buf_;           // Device [max_prefill_chunk, hidden]
+    UsmBuffer x_norm_buf_;      // Device [max_prefill_chunk, hidden]
+    UsmBuffer q_or_qkv_buf_;    // Device [max_prefill_chunk, max(q_gate_dim, ssm_qkv_dim)]
+    UsmBuffer qkv_conv_buf_;    // Device [max_prefill_chunk, ssm_qkv_dim]
+    UsmBuffer kv_or_z_buf_;     // Device [max_prefill_chunk, max(2*kv_dim, ssm_inner)]
+    UsmBuffer alpha_buf_;       // Device [max_prefill_chunk, ssm_n_v_heads]
+    UsmBuffer beta_buf_;        // Device [max_prefill_chunk, ssm_n_v_heads]
+    UsmBuffer attn_out_buf_;    // Device [max_prefill_chunk, max(n_q_heads*head_dim, ssm_inner)]
+    UsmBuffer ffn_gate_buf_;    // Device [max_prefill_chunk, max(intermediate, shexp_inter)]
+    UsmBuffer ffn_up_buf_;      // Device [max_prefill_chunk, max(intermediate, shexp_inter)]
+    UsmBuffer logits_buf_;      // Shared [kMaxVerifyTokens * vocab_size]
+
+    // MoE scratch buffers (allocated only when cfg_.is_moe())
+    UsmBuffer moe_router_logits_;  // Device [max_prefill_chunk, expert_count]
+    UsmBuffer moe_topk_ids_;       // Shared [max_prefill_chunk, top_k]
+    UsmBuffer moe_topk_weights_;   // Shared [max_prefill_chunk, top_k] (when mmap MoE) or Device
+    UsmBuffer moe_mid_buf_;        // Device [max_prefill_chunk, top_k, expert_ffn_size]
+    UsmBuffer moe_shexp_out_;      // Device [max_prefill_chunk, hidden]
+    // Tiny host staging buffers for zero-copy CPU execution of mmap-backed MoE spillover layers
+    std::vector<float> moe_cpu_x_norm_;
+    std::vector<float> moe_cpu_out_;
+    std::vector<float> moe_cpu_mid_;
+    struct CpuMoEPool;
+    std::unique_ptr<CpuMoEPool> cpu_moe_pool_;
+
+    // Qwen4 mHC + PLE + fused DeltaNet scratch buffers (allocated only when cfg_.is_qwen4())
+    UsmBuffer res_hc_buf_;         // Device [M, hc * hidden]
+    UsmBuffer hc_xn_buf_;          // Device [M, hc * hidden]
+    UsmBuffer hc_lo_inj_buf_;      // Device [M, low_rank + hc]
+    UsmBuffer hc_lo_buf_;          // Device [M, low_rank]
+    UsmBuffer hc_inject_buf_;      // Device [M, hc]
+    UsmBuffer hc_gate_buf_;        // Device [M, hc * hidden]
+    UsmBuffer qkv_gate_buf_;       // Device [M, ssm_qkv_dim + ssm_inner]
+    UsmBuffer beta_alpha_buf_;     // Device [M, 2 * ssm_n_v_heads]
+    UsmBuffer ple_emb_host_buf_;   // Shared [M, hidden]
+    UsmBuffer ple_emb_dev_buf_;    // Device [M, hidden]
+    UsmBuffer ple_key_buf_;        // Device [M, hc * hidden]
+    UsmBuffer ple_val_buf_;        // Device [M, hidden]
+    UsmBuffer ple_gated_buf_;      // Device [M, hc * hidden]
+    UsmBuffer ple_normed_buf_;     // Device [M, hc * hidden]
+    // Qwen4 QSA Sparse Attention scratch buffers
+    UsmBuffer qsa_k_raw_buf_;       // Device [M, qsa_idx_dim]
+    UsmBuffer qsa_q_buf_;           // Device [M, qsa_idx_heads * qsa_idx_dim]
+    UsmBuffer qsa_scores_buf_;      // Device [M, qsa_scores_max_blocks_] (grown lazily if max_seq > initial)
+    std::size_t qsa_scores_max_blocks_ = 0;
+    UsmBuffer qsa_sel_blocks_buf_;  // Device [M, qsa_top_k / qsa_kpool] int32
+    UsmBuffer qsa_sel_counts_buf_;  // Device [M] int32
+
+    // FlashDecoding Split-KV scratch
+    static constexpr std::size_t kFlashMaxSplits = 16;
+    UsmBuffer flash_p_out_;
+    UsmBuffer flash_p_m_;
+    UsmBuffer flash_p_l_;
+    kernels::FlashDecodeScratch flash_scratch_{};
+};
+
+}  // namespace iearc

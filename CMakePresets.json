@@ -1,0 +1,70 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-sycl-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "icx",
+        "IEARC_BUILD_TESTS": "ON",
+        "IEARC_AOT_TARGET": "ptl-h"
+      }
+    },
+    {
+      "name": "windows-sycl-debug",
+      "displayName": "Windows SYCL Debug (icx + Ninja)",
+      "inherits": "windows-sycl-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "IEARC_ENABLE_AOT": "OFF"
+      }
+    },
+    {
+      "name": "windows-sycl-release",
+      "displayName": "Windows SYCL Release (icx + Ninja)",
+      "inherits": "windows-sycl-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "IEARC_ENABLE_AOT": "OFF"
+      }
+    },
+    {
+      "name": "windows-sycl-release-aot",
+      "displayName": "Windows SYCL Release AOT intel_gpu_ptl_h (icx + Ninja)",
+      "inherits": "windows-sycl-release",
+      "cacheVariables": {
+        "IEARC_ENABLE_AOT": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-sycl-debug",
+      "configurePreset": "windows-sycl-debug"
+    },
+    {
+      "name": "windows-sycl-release",
+      "configurePreset": "windows-sycl-release"
+    },
+    {
+      "name": "windows-sycl-release-aot",
+      "configurePreset": "windows-sycl-release-aot"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-sycl-release",
+      "configurePreset": "windows-sycl-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

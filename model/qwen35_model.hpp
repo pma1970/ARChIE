@@ -100,6 +100,8 @@ public:
         std::uint64_t device_headroom_bytes = 1200ULL * 1024 * 1024);
     ~Qwen35Model();
 
+    static Qwen35Config parse_config(const Q4ArcFile& file);
+
     const Qwen35Config& config() const noexcept { return cfg_; }
     std::uint64_t weight_bytes() const noexcept { return weight_bytes_; }
     std::uint64_t active_weight_bytes() const noexcept { return active_weight_bytes_; }
@@ -201,7 +203,6 @@ private:
         TensorView ple_conv1d;     // [hc * hidden, 4] F32
     };
 
-    static Qwen35Config parse_config(const Q4ArcFile& file);
     void load_tensor(
         const Q4ArcFile& file,
         const std::string& name,

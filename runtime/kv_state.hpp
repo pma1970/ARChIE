@@ -37,6 +37,50 @@ struct HybridStateConfig {
     bool is_full_attention_layer(std::size_t layer) const noexcept {
         return ((layer + 1) % full_attention_interval) == 0;
     }
+
+    // Exact USM Device footprint of one HybridSequenceState (KV + QSA + DeltaNet + Conv + PLE)
+    std::uint64_t estimate_state_bytes() const noexcept {
+        std::uint64_t n_attn = 0, n_ssm = 0;
+        for (std::size_t l = 0; l < n_layers; ++l) {
+            if (is_full_attention_layer(l)) ++n_attn;
+            else ++n_ssm;
+        }
+        const std::uint64_t kv_layer =
+            static_cast<std::uint64_t>(max_seq_len) * n_kv_heads * attn_head_dim * sizeof(sycl::half);
+        const bool has_qsa = (qsa_kpool > 0 && qsa_idx_dim > 0);
+        const std::uint64_t qsa_raw =
+            has_qsa ? (static_cast<std::uint64_t>(max_seq_len) * qsa_idx_dim * sizeof(sycl::half)) : 0;
+        const std::uint64_t qsa_pool =
+            has_qsa ? (static_cast<std::uint64_t>(max_seq_len / qsa_kpool) * qsa_idx_dim * sizeof(sycl::half)) : 0;
+        const std::uint64_t ssm_layer =
+            static_cast<std::uint64_t>(ssm_n_v_heads) * ssm_head_dim * ssm_head_dim * sizeof(float);
+        const std::uint64_t conv_layer =
+            static_cast<std::uint64_t>(ssm_conv_kernel - 1) * ssm_conv_channels * sizeof(float);
+        const std::uint64_t ple_bytes =
+            (ple_conv_channels > 0 && ple_conv_hist > 0)
+                ? (static_cast<std::uint64_t>(ple_conv_hist) * ple_conv_channels * sizeof(float))
+                : 0;
+        return n_attn * (2 * kv_layer + qsa_raw + qsa_pool) +
+               n_ssm * (ssm_layer + conv_layer) +
+               ple_bytes;
+    }
+
+    // Exact USM Device footprint of one SpecCheckpointBuffer
+    std::uint64_t estimate_spec_checkpoint_bytes(std::size_t max_draft = 4) const noexcept {
+        std::uint64_t n_ssm = 0;
+        for (std::size_t l = 0; l < n_layers; ++l) {
+            if (!is_full_attention_layer(l)) ++n_ssm;
+        }
+        const std::uint64_t ssm_layer =
+            static_cast<std::uint64_t>(ssm_n_v_heads) * ssm_head_dim * ssm_head_dim * sizeof(float);
+        const std::uint64_t conv_layer =
+            static_cast<std::uint64_t>(ssm_conv_kernel - 1) * ssm_conv_channels * sizeof(float);
+        const std::uint64_t ple_bytes =
+            (ple_conv_channels > 0 && ple_conv_hist > 0)
+                ? (static_cast<std::uint64_t>(ple_conv_hist) * ple_conv_channels * sizeof(float))
+                : 0;
+        return static_cast<std::uint64_t>(max_draft) * (n_ssm * (ssm_layer + conv_layer) + ple_bytes);
+    }
 };
 
 // Holds all GPU-resident state for one active sequence:

@@ -94,4 +94,17 @@ sycl::event gemv_q8_arc_small_m_f32(
     std::size_t K,
     const float* residual = nullptr);
 
+// Fused Dual Gate/Up Q8_ARC_G32 GEMV + SwiGLU (for M=1..8, e.g. Qwen4 Shared Expert):
+//   out[m, n] = silu(dot(W_gate[n, :], X[m, :])) * dot(W_up[n, :], X[m, :])
+// Reads X into SLM once, streams both matrices in one launch, and uses Split-K for small N.
+sycl::event gate_up_swiglu_q8_arc_f32(
+    sycl::queue& q,
+    const float* X,
+    const TensorView& W_gate,
+    const TensorView& W_up,
+    float* out,
+    std::size_t M,
+    std::size_t N,
+    std::size_t K);
+
 }  // namespace iearc::kernels

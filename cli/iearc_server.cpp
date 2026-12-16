@@ -103,10 +103,18 @@ int main(int argc, char** argv) {
 
         auto file = iearc::Q4ArcFile::open(model_path);
         auto tokenizer = iearc::BpeTokenizer::from_q4arc(file);
-        // Reserve extra WDDM headroom for server-side PrefixStateCache + SpecCheckpointBuffer + long KV/QSA cache
-        const std::uint64_t kv_est_mb = (cfg.max_seq_len / 4096 + 1) * 185ULL * (cfg.enable_prefix_cache ? 2ULL : 1ULL);
-        const std::uint64_t spec_est_mb = cfg.enable_speculative ? 300ULL : 0ULL;
-        const std::uint64_t headroom_bytes = (1000ULL + kv_est_mb + spec_est_mb) * 1024ULL * 1024ULL;
+        // Compute exact WDDM USM Device headroom from actual model KV/QSA/SSM/Spec/Vision sizes
+        // (+ 450 MiB safety margin for activation scratch + Level Zero driver/OS residency)
+        // so maximum MoE layers stay resident on GPU without approaching the 16.39 GiB cap!
+        const auto pre_cfg = iearc::Qwen35Model::parse_config(file);
+        const auto state_cfg = pre_cfg.to_state_config(cfg.max_seq_len);
+        const std::uint64_t state_bytes =
+            state_cfg.estimate_state_bytes() * (cfg.enable_prefix_cache ? 2ULL : 1ULL);
+        const std::uint64_t spec_bytes =
+            cfg.enable_speculative ? state_cfg.estimate_spec_checkpoint_bytes(4) : 0ULL;
+        const std::uint64_t vision_bytes = mmproj_path.empty() ? 0ULL : (200ULL * 1024ULL * 1024ULL);
+        const std::uint64_t safety_margin = 450ULL * 1024ULL * 1024ULL;
+        const std::uint64_t headroom_bytes = state_bytes + spec_bytes + vision_bytes + safety_margin;
         iearc::Qwen35Model model(
             ctx, file, prefill_chunk, iearc::AllocKind::Device, &tracker, ple_gguf_path, headroom_bytes);
         iearc::vision::QwenVisionEncoder vision_enc;

@@ -758,6 +758,594 @@ sycl::event gemv_fp16_f32(
     });
 }
 
+namespace {
+
+inline float dot_q8_u32_f4(std::uint32_t packed, sycl::float4 xv) {
+    const float w0 = static_cast<float>(static_cast<std::int8_t>( packed        & 0xFFu));
+    const float w1 = static_cast<float>(static_cast<std::int8_t>((packed >>  8) & 0xFFu));
+    const float w2 = static_cast<float>(static_cast<std::int8_t>((packed >> 16) & 0xFFu));
+    const float w3 = static_cast<float>(static_cast<std::int8_t>((packed >> 24) & 0xFFu));
+    return sycl::fma(w0, xv.x(), sycl::fma(w1, xv.y(), sycl::fma(w2, xv.z(), w3 * xv.w())));
+}
+
+// High-bandwidth coalesced 64B/128B Q8_ARC_G32 GEMV for medium/large N (1, 2, or 4 rows per SIMD16 SG).
+template <int RowsPerSg, bool UseSlmX>
+sycl::event launch_gemv_q8_multi_row(
+    sycl::queue& q,
+    const float* x,
+    const std::int8_t* qs,
+    const sycl::half* scales,
+    float* y,
+    const float* residual,
+    std::size_t N,
+    std::size_t K) {
+    constexpr std::size_t kSgSize = 16;
+    constexpr std::size_t kSgsPerWg = 16;
+    constexpr std::size_t kWgSize = kSgSize * kSgsPerWg;
+    constexpr std::size_t kRowsPerWg = kSgsPerWg * RowsPerSg;
+
+    const std::size_t n_wgs = (N + kRowsPerWg - 1) / kRowsPerWg;
+    const std::size_t n_groups = K >> 5;
+    const std::size_t chunks64 = K >> 6;
+    const std::size_t chunks128 = chunks64 >> 1;
+    const bool has_tail32 = (K & 32u) != 0u;
+    const std::size_t slm_elems = UseSlmX ? K : 1;
+
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> x_slm(sycl::range<1>(slm_elems), h);
+
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_wgs * kWgSize), sycl::range<1>(kWgSize)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const std::size_t lid = item.get_local_linear_id();
+                if constexpr (UseSlmX) {
+                    const std::size_t k4 = K >> 2;
+                    const auto* x4 = reinterpret_cast<const sycl::float4*>(x);
+                    auto* slm4 = reinterpret_cast<sycl::float4*>(
+                        x_slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+                    for (std::size_t i = lid; i < k4; i += kWgSize) {
+                        slm4[i] = x4[i];
+                    }
+                    sycl::group_barrier(item.get_group());
+                }
+
+                const auto sg = item.get_sub_group();
+                const std::size_t sg_id = item.get_group_linear_id() * kSgsPerWg + sg.get_group_linear_id();
+                const std::size_t lane = sg.get_local_linear_id();
+                const std::size_t base_row = sg_id * RowsPerSg;
+                if (base_row >= N) return;
+
+                const std::size_t g_local = lane >> 3;  // 0 for lanes 0..7, 1 for lanes 8..15
+                const float* x_src = UseSlmX
+                    ? x_slm.template get_multi_ptr<sycl::access::decorated::no>().get()
+                    : x;
+
+                float acc[RowsPerSg];
+                #pragma unroll
+                for (int r = 0; r < RowsPerSg; ++r) acc[r] = 0.0f;
+
+                // 2x unrolled: 128 weights (128B = 2 cachelines) per iteration across SIMD16
+                for (std::size_t c2 = 0; c2 < chunks128; ++c2) {
+                    const std::size_t c0 = c2 * 2;
+                    const std::size_t c1 = c0 + 1;
+                    const sycl::float4 xv0 = *reinterpret_cast<const sycl::float4*>(x_src + c0 * 64 + lane * 4);
+                    const sycl::float4 xv1 = *reinterpret_cast<const sycl::float4*>(x_src + c1 * 64 + lane * 4);
+
+                    #pragma unroll
+                    for (int r = 0; r < RowsPerSg; ++r) {
+                        const std::size_t row = base_row + r;
+                        if (row < N) {
+                            const auto* row_u32 = reinterpret_cast<const std::uint32_t*>(qs + row * K);
+                            const sycl::half* row_sc = scales + row * n_groups;
+                            const std::uint32_t p0 = row_u32[c0 * 16 + lane];
+                            const std::uint32_t p1 = row_u32[c1 * 16 + lane];
+                            const float sc0 = static_cast<float>(row_sc[c0 * 2 + g_local]);
+                            const float sc1 = static_cast<float>(row_sc[c1 * 2 + g_local]);
+                            acc[r] = sycl::fma(dot_q8_u32_f4(p0, xv0), sc0, acc[r]);
+                            acc[r] = sycl::fma(dot_q8_u32_f4(p1, xv1), sc1, acc[r]);
+                        }
+                    }
+                }
+
+                if (chunks64 & 1u) {
+                    const std::size_t c = chunks64 - 1;
+                    const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(x_src + c * 64 + lane * 4);
+                    #pragma unroll
+                    for (int r = 0; r < RowsPerSg; ++r) {
+                        const std::size_t row = base_row + r;
+                        if (row < N) {
+                            const auto* row_u32 = reinterpret_cast<const std::uint32_t*>(qs + row * K);
+                            const sycl::half* row_sc = scales + row * n_groups;
+                            const std::uint32_t p = row_u32[c * 16 + lane];
+                            const float sc = static_cast<float>(row_sc[c * 2 + g_local]);
+                            acc[r] = sycl::fma(dot_q8_u32_f4(p, xv), sc, acc[r]);
+                        }
+                    }
+                }
+
+                if (has_tail32) {
+                    const std::size_t k0 = chunks64 * 64 + lane * 2;
+                    const float x0 = x_src[k0];
+                    const float x1 = x_src[k0 + 1];
+                    #pragma unroll
+                    for (int r = 0; r < RowsPerSg; ++r) {
+                        const std::size_t row = base_row + r;
+                        if (row < N) {
+                            const std::int8_t* w_row = qs + row * K;
+                            const float sc = static_cast<float>(scales[row * n_groups + (n_groups - 1)]);
+                            const float d = static_cast<float>(w_row[k0]) * x0 + static_cast<float>(w_row[k0 + 1]) * x1;
+                            acc[r] = sycl::fma(d, sc, acc[r]);
+                        }
+                    }
+                }
+
+                #pragma unroll
+                for (int r = 0; r < RowsPerSg; ++r) {
+                    const std::size_t row = base_row + r;
+                    if (row < N) {
+                        const float sum = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                        if (lane == 0) {
+                            y[row] = (residual != nullptr) ? (sum + residual[row]) : sum;
+                        }
+                    }
+                }
+            });
+    });
+}
+
+// Split-K Q8_ARC_G32 GEMV for small/medium N (e.g. N=64, 128, 256, 260, 512) so all 96 EUs stay saturated.
+// SgsPerRow = 16 -> 1 row/WG (N WGs), SgsPerRow = 4 -> 4 rows/WG (ceil(N/4) WGs).
+template <std::size_t SgsPerRow, bool UseSlmX>
+sycl::event launch_gemv_q8_split_k(
+    sycl::queue& q,
+    const float* x,
+    const std::int8_t* qs,
+    const sycl::half* scales,
+    float* y,
+    const float* residual,
+    std::size_t N,
+    std::size_t K) {
+    constexpr std::size_t kSgSize = 16;
+    constexpr std::size_t kSgsPerWg = 16;
+    constexpr std::size_t kWgSize = kSgSize * kSgsPerWg;
+    constexpr std::size_t kRowsPerWg = kSgsPerWg / SgsPerRow;
+
+    const std::size_t n_wgs = (N + kRowsPerWg - 1) / kRowsPerWg;
+    const std::size_t n_groups = K >> 5;
+    const std::size_t chunks64 = K >> 6;
+    const bool has_tail32 = (K & 32u) != 0u;
+    const std::size_t slm_elems = UseSlmX ? K : 1;
+
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> x_slm(sycl::range<1>(slm_elems), h);
+        sycl::local_accessor<float, 1> red_slm(sycl::range<1>(kSgsPerWg), h);
+
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_wgs * kWgSize), sycl::range<1>(kWgSize)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const std::size_t lid = item.get_local_linear_id();
+                if constexpr (UseSlmX) {
+                    const std::size_t k4 = K >> 2;
+                    const auto* x4 = reinterpret_cast<const sycl::float4*>(x);
+                    auto* slm4 = reinterpret_cast<sycl::float4*>(
+                        x_slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+                    for (std::size_t i = lid; i < k4; i += kWgSize) {
+                        slm4[i] = x4[i];
+                    }
+                    sycl::group_barrier(item.get_group());
+                }
+
+                const auto sg = item.get_sub_group();
+                const std::size_t sg_local = sg.get_group_linear_id();
+                const std::size_t lane = sg.get_local_linear_id();
+                const std::size_t local_row = sg_local / SgsPerRow;
+                const std::size_t k_split = sg_local % SgsPerRow;
+                const std::size_t row = item.get_group_linear_id() * kRowsPerWg + local_row;
+
+                const float* x_src = UseSlmX
+                    ? x_slm.template get_multi_ptr<sycl::access::decorated::no>().get()
+                    : x;
+
+                float acc = 0.0f;
+                if (row < N) {
+                    const auto* row_u32 = reinterpret_cast<const std::uint32_t*>(qs + row * K);
+                    const sycl::half* row_sc = scales + row * n_groups;
+                    const std::size_t g_local = lane >> 3;
+
+                    for (std::size_t c = k_split; c < chunks64; c += SgsPerRow) {
+                        const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(x_src + c * 64 + lane * 4);
+                        const std::uint32_t p = row_u32[c * 16 + lane];
+                        const float sc = static_cast<float>(row_sc[c * 2 + g_local]);
+                        acc = sycl::fma(dot_q8_u32_f4(p, xv), sc, acc);
+                    }
+                    if (has_tail32 && k_split == 0) {
+                        const std::size_t k0 = chunks64 * 64 + lane * 2;
+                        const std::int8_t* w_row = qs + row * K;
+                        const float sc = static_cast<float>(row_sc[n_groups - 1]);
+                        const float d = static_cast<float>(w_row[k0]) * x_src[k0] +
+                                        static_cast<float>(w_row[k0 + 1]) * x_src[k0 + 1];
+                        acc = sycl::fma(d, sc, acc);
+                    }
+                }
+
+                if constexpr (SgsPerRow == kSgsPerWg) {
+                    const float total = sycl::reduce_over_group(item.get_group(), acc, sycl::plus<float>());
+                    if (lid == 0 && row < N) {
+                        y[row] = (residual != nullptr) ? (total + residual[row]) : total;
+                    }
+                } else {
+                    const float sg_sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                    if (lane == 0) {
+                        red_slm[sg_local] = sg_sum;
+                    }
+                    sycl::group_barrier(item.get_group());
+                    if (k_split == 0 && lane == 0 && row < N) {
+                        float total = 0.0f;
+                        const std::size_t base = local_row * SgsPerRow;
+                        #pragma unroll
+                        for (std::size_t s = 0; s < SgsPerRow; ++s) {
+                            total += red_slm[base + s];
+                        }
+                        y[row] = (residual != nullptr) ? (total + residual[row]) : total;
+                    }
+                }
+            });
+    });
+}
+
+// Small-batch (2 <= M <= 8) Q8_ARC_G32 GEMV with SLM activation caching, 64B coalesced weight loads,
+// and optional Split-K (SgsPerRow = 1, 4, or 16) for speculative decoding verification.
+template <int BatchM, std::size_t SgsPerRow, bool UseSlmX>
+sycl::event launch_gemv_q8_small_m_impl(
+    sycl::queue& q,
+    const float* X,
+    const std::int8_t* qs,
+    const sycl::half* scales,
+    float* Y,
+    const float* residual,
+    std::size_t N,
+    std::size_t K) {
+    constexpr std::size_t kSgSize = 16;
+    constexpr std::size_t kSgsPerWg = 16;
+    constexpr std::size_t kWgSize = kSgSize * kSgsPerWg;
+    constexpr std::size_t kRowsPerWg = kSgsPerWg / SgsPerRow;
+
+    const std::size_t n_wgs = (N + kRowsPerWg - 1) / kRowsPerWg;
+    const std::size_t n_groups = K >> 5;
+    const std::size_t chunks64 = K >> 6;
+    const bool has_tail32 = (K & 32u) != 0u;
+    const std::size_t slm_elems = UseSlmX ? (BatchM * K) : 1;
+    const std::size_t red_elems = (SgsPerRow > 1) ? (kSgsPerWg * BatchM) : 1;
+
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> x_slm(sycl::range<1>(slm_elems), h);
+        sycl::local_accessor<float, 1> red_slm(sycl::range<1>(red_elems), h);
+
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_wgs * kWgSize), sycl::range<1>(kWgSize)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const std::size_t lid = item.get_local_linear_id();
+                if constexpr (UseSlmX) {
+                    const std::size_t total4 = (BatchM * K) >> 2;
+                    const auto* x4 = reinterpret_cast<const sycl::float4*>(X);
+                    auto* slm4 = reinterpret_cast<sycl::float4*>(
+                        x_slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+                    for (std::size_t i = lid; i < total4; i += kWgSize) {
+                        slm4[i] = x4[i];
+                    }
+                    sycl::group_barrier(item.get_group());
+                }
+
+                const auto sg = item.get_sub_group();
+                const std::size_t sg_local = sg.get_group_linear_id();
+                const std::size_t lane = sg.get_local_linear_id();
+                const std::size_t local_row = sg_local / SgsPerRow;
+                const std::size_t k_split = sg_local % SgsPerRow;
+                const std::size_t row = item.get_group_linear_id() * kRowsPerWg + local_row;
+
+                const float* x_base = UseSlmX
+                    ? x_slm.template get_multi_ptr<sycl::access::decorated::no>().get()
+                    : X;
+
+                float acc[BatchM];
+                #pragma unroll
+                for (int m = 0; m < BatchM; ++m) acc[m] = 0.0f;
+
+                if (row < N) {
+                    const auto* row_u32 = reinterpret_cast<const std::uint32_t*>(qs + row * K);
+                    const sycl::half* row_sc = scales + row * n_groups;
+                    const std::size_t g_local = lane >> 3;
+
+                    for (std::size_t c = k_split; c < chunks64; c += SgsPerRow) {
+                        const std::uint32_t p = row_u32[c * 16 + lane];
+                        const float sc = static_cast<float>(row_sc[c * 2 + g_local]);
+                        const float w0 = static_cast<float>(static_cast<std::int8_t>( p        & 0xFFu)) * sc;
+                        const float w1 = static_cast<float>(static_cast<std::int8_t>((p >>  8) & 0xFFu)) * sc;
+                        const float w2 = static_cast<float>(static_cast<std::int8_t>((p >> 16) & 0xFFu)) * sc;
+                        const float w3 = static_cast<float>(static_cast<std::int8_t>((p >> 24) & 0xFFu)) * sc;
+                        const std::size_t k_off = c * 64 + lane * 4;
+
+                        #pragma unroll
+                        for (int m = 0; m < BatchM; ++m) {
+                            const sycl::float4 xv =
+                                *reinterpret_cast<const sycl::float4*>(x_base + static_cast<std::size_t>(m) * K + k_off);
+                            acc[m] = sycl::fma(w0, xv.x(),
+                                     sycl::fma(w1, xv.y(),
+                                     sycl::fma(w2, xv.z(),
+                                     sycl::fma(w3, xv.w(), acc[m]))));
+                        }
+                    }
+
+                    if (has_tail32 && k_split == 0) {
+                        const std::size_t k0 = chunks64 * 64 + lane * 2;
+                        const std::int8_t* w_row = qs + row * K;
+                        const float sc = static_cast<float>(row_sc[n_groups - 1]);
+                        const float w0 = static_cast<float>(w_row[k0]) * sc;
+                        const float w1 = static_cast<float>(w_row[k0 + 1]) * sc;
+                        #pragma unroll
+                        for (int m = 0; m < BatchM; ++m) {
+                            const float* xm = x_base + static_cast<std::size_t>(m) * K + k0;
+                            acc[m] = sycl::fma(w0, xm[0], sycl::fma(w1, xm[1], acc[m]));
+                        }
+                    }
+                }
+
+                if constexpr (SgsPerRow == 1) {
+                    if (row < N) {
+                        #pragma unroll
+                        for (int m = 0; m < BatchM; ++m) {
+                            const float sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                            if (lane == 0) {
+                                const std::size_t out_idx = static_cast<std::size_t>(m) * N + row;
+                                Y[out_idx] = (residual != nullptr) ? (sum + residual[out_idx]) : sum;
+                            }
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int m = 0; m < BatchM; ++m) {
+                        const float sg_sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                        if (lane == 0) {
+                            red_slm[sg_local * BatchM + m] = sg_sum;
+                        }
+                    }
+                    sycl::group_barrier(item.get_group());
+                    if (k_split == 0 && lane == 0 && row < N) {
+                        const std::size_t base = local_row * SgsPerRow;
+                        #pragma unroll
+                        for (int m = 0; m < BatchM; ++m) {
+                            float total = 0.0f;
+                            #pragma unroll
+                            for (std::size_t s = 0; s < SgsPerRow; ++s) {
+                                total += red_slm[(base + s) * BatchM + m];
+                            }
+                            const std::size_t out_idx = static_cast<std::size_t>(m) * N + row;
+                            Y[out_idx] = (residual != nullptr) ? (total + residual[out_idx]) : total;
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <int BatchM>
+sycl::event dispatch_gemv_q8_small_m_batch(
+    sycl::queue& q,
+    const float* X,
+    const std::int8_t* qs,
+    const sycl::half* scales,
+    float* Y,
+    const float* residual,
+    std::size_t N,
+    std::size_t K) {
+    const bool use_slm = (static_cast<std::size_t>(BatchM) * K <= kMaxSlmFloats);
+    if (N <= 128) {
+        return use_slm
+            ? launch_gemv_q8_small_m_impl<BatchM, 16, true>(q, X, qs, scales, Y, residual, N, K)
+            : launch_gemv_q8_small_m_impl<BatchM, 16, false>(q, X, qs, scales, Y, residual, N, K);
+    }
+    if (N <= 512) {
+        return use_slm
+            ? launch_gemv_q8_small_m_impl<BatchM, 4, true>(q, X, qs, scales, Y, residual, N, K)
+            : launch_gemv_q8_small_m_impl<BatchM, 4, false>(q, X, qs, scales, Y, residual, N, K);
+    }
+    return use_slm
+        ? launch_gemv_q8_small_m_impl<BatchM, 1, true>(q, X, qs, scales, Y, residual, N, K)
+        : launch_gemv_q8_small_m_impl<BatchM, 1, false>(q, X, qs, scales, Y, residual, N, K);
+}
+
+// Fused Dual Gate/Up Q8_ARC_G32 GEMV + SwiGLU for 1 <= BatchM <= 8 with Split-K.
+template <int BatchM, std::size_t SgsPerRow, bool UseSlmX>
+sycl::event launch_gate_up_swiglu_q8_impl(
+    sycl::queue& q,
+    const float* X,
+    const std::int8_t* qs_gate,
+    const sycl::half* sc_gate,
+    const std::int8_t* qs_up,
+    const sycl::half* sc_up,
+    float* out,
+    std::size_t N,
+    std::size_t K) {
+    constexpr std::size_t kSgSize = 16;
+    constexpr std::size_t kSgsPerWg = 16;
+    constexpr std::size_t kWgSize = kSgSize * kSgsPerWg;
+    constexpr std::size_t kRowsPerWg = kSgsPerWg / SgsPerRow;
+
+    const std::size_t n_wgs = (N + kRowsPerWg - 1) / kRowsPerWg;
+    const std::size_t n_groups = K >> 5;
+    const std::size_t chunks64 = K >> 6;
+    const bool has_tail32 = (K & 32u) != 0u;
+    const std::size_t slm_elems = UseSlmX ? (BatchM * K) : 1;
+    const std::size_t red_elems = (SgsPerRow > 1) ? (kSgsPerWg * BatchM * 2) : 1;
+
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> x_slm(sycl::range<1>(slm_elems), h);
+        sycl::local_accessor<float, 1> red_slm(sycl::range<1>(red_elems), h);
+
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_wgs * kWgSize), sycl::range<1>(kWgSize)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const std::size_t lid = item.get_local_linear_id();
+                if constexpr (UseSlmX) {
+                    const std::size_t total4 = (BatchM * K) >> 2;
+                    const auto* x4 = reinterpret_cast<const sycl::float4*>(X);
+                    auto* slm4 = reinterpret_cast<sycl::float4*>(
+                        x_slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+                    for (std::size_t i = lid; i < total4; i += kWgSize) {
+                        slm4[i] = x4[i];
+                    }
+                    sycl::group_barrier(item.get_group());
+                }
+
+                const auto sg = item.get_sub_group();
+                const std::size_t sg_local = sg.get_group_linear_id();
+                const std::size_t lane = sg.get_local_linear_id();
+                const std::size_t local_row = sg_local / SgsPerRow;
+                const std::size_t k_split = sg_local % SgsPerRow;
+                const std::size_t row = item.get_group_linear_id() * kRowsPerWg + local_row;
+
+                const float* x_base = UseSlmX
+                    ? x_slm.template get_multi_ptr<sycl::access::decorated::no>().get()
+                    : X;
+
+                float acc_g[BatchM];
+                float acc_u[BatchM];
+                #pragma unroll
+                for (int m = 0; m < BatchM; ++m) {
+                    acc_g[m] = 0.0f;
+                    acc_u[m] = 0.0f;
+                }
+
+                if (row < N) {
+                    const auto* g_u32 = reinterpret_cast<const std::uint32_t*>(qs_gate + row * K);
+                    const auto* u_u32 = reinterpret_cast<const std::uint32_t*>(qs_up + row * K);
+                    const sycl::half* g_sc = sc_gate + row * n_groups;
+                    const sycl::half* u_sc = sc_up + row * n_groups;
+                    const std::size_t g_local = lane >> 3;
+
+                    for (std::size_t c = k_split; c < chunks64; c += SgsPerRow) {
+                        const std::uint32_t pg = g_u32[c * 16 + lane];
+                        const std::uint32_t pu = u_u32[c * 16 + lane];
+                        const std::size_t sc_idx = c * 2 + g_local;
+                        const float sg_v = static_cast<float>(g_sc[sc_idx]);
+                        const float su_v = static_cast<float>(u_sc[sc_idx]);
+                        const std::size_t k_off = c * 64 + lane * 4;
+
+                        if constexpr (BatchM == 1) {
+                            const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(x_base + k_off);
+                            acc_g[0] = sycl::fma(dot_q8_u32_f4(pg, xv), sg_v, acc_g[0]);
+                            acc_u[0] = sycl::fma(dot_q8_u32_f4(pu, xv), su_v, acc_u[0]);
+                        } else {
+                            const float wg0 = static_cast<float>(static_cast<std::int8_t>( pg        & 0xFFu)) * sg_v;
+                            const float wg1 = static_cast<float>(static_cast<std::int8_t>((pg >>  8) & 0xFFu)) * sg_v;
+                            const float wg2 = static_cast<float>(static_cast<std::int8_t>((pg >> 16) & 0xFFu)) * sg_v;
+                            const float wg3 = static_cast<float>(static_cast<std::int8_t>((pg >> 24) & 0xFFu)) * sg_v;
+                            const float wu0 = static_cast<float>(static_cast<std::int8_t>( pu        & 0xFFu)) * su_v;
+                            const float wu1 = static_cast<float>(static_cast<std::int8_t>((pu >>  8) & 0xFFu)) * su_v;
+                            const float wu2 = static_cast<float>(static_cast<std::int8_t>((pu >> 16) & 0xFFu)) * su_v;
+                            const float wu3 = static_cast<float>(static_cast<std::int8_t>((pu >> 24) & 0xFFu)) * su_v;
+                            #pragma unroll
+                            for (int m = 0; m < BatchM; ++m) {
+                                const sycl::float4 xv =
+                                    *reinterpret_cast<const sycl::float4*>(x_base + static_cast<std::size_t>(m) * K + k_off);
+                                acc_g[m] = sycl::fma(wg0, xv.x(),
+                                           sycl::fma(wg1, xv.y(),
+                                           sycl::fma(wg2, xv.z(),
+                                           sycl::fma(wg3, xv.w(), acc_g[m]))));
+                                acc_u[m] = sycl::fma(wu0, xv.x(),
+                                           sycl::fma(wu1, xv.y(),
+                                           sycl::fma(wu2, xv.z(),
+                                           sycl::fma(wu3, xv.w(), acc_u[m]))));
+                            }
+                        }
+                    }
+
+                    if (has_tail32 && k_split == 0) {
+                        const std::size_t k0 = chunks64 * 64 + lane * 2;
+                        const std::int8_t* wg_row = qs_gate + row * K;
+                        const std::int8_t* wu_row = qs_up + row * K;
+                        const float sg_v = static_cast<float>(g_sc[n_groups - 1]);
+                        const float su_v = static_cast<float>(u_sc[n_groups - 1]);
+                        const float wg0 = static_cast<float>(wg_row[k0]) * sg_v;
+                        const float wg1 = static_cast<float>(wg_row[k0 + 1]) * sg_v;
+                        const float wu0 = static_cast<float>(wu_row[k0]) * su_v;
+                        const float wu1 = static_cast<float>(wu_row[k0 + 1]) * su_v;
+                        #pragma unroll
+                        for (int m = 0; m < BatchM; ++m) {
+                            const float* xm = x_base + static_cast<std::size_t>(m) * K + k0;
+                            acc_g[m] = sycl::fma(wg0, xm[0], sycl::fma(wg1, xm[1], acc_g[m]));
+                            acc_u[m] = sycl::fma(wu0, xm[0], sycl::fma(wu1, xm[1], acc_u[m]));
+                        }
+                    }
+                }
+
+                if constexpr (SgsPerRow == 1) {
+                    if (row < N) {
+                        #pragma unroll
+                        for (int m = 0; m < BatchM; ++m) {
+                            const float sum_g = sycl::reduce_over_group(sg, acc_g[m], sycl::plus<float>());
+                            const float sum_u = sycl::reduce_over_group(sg, acc_u[m], sycl::plus<float>());
+                            if (lane == 0) {
+                                const float silu_g = sum_g / (1.0f + sycl::exp(-sum_g));
+                                out[static_cast<std::size_t>(m) * N + row] = silu_g * sum_u;
+                            }
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int m = 0; m < BatchM; ++m) {
+                        const float sg_g = sycl::reduce_over_group(sg, acc_g[m], sycl::plus<float>());
+                        const float sg_u = sycl::reduce_over_group(sg, acc_u[m], sycl::plus<float>());
+                        if (lane == 0) {
+                            red_slm[(sg_local * BatchM + m) * 2 + 0] = sg_g;
+                            red_slm[(sg_local * BatchM + m) * 2 + 1] = sg_u;
+                        }
+                    }
+                    sycl::group_barrier(item.get_group());
+                    if (k_split == 0 && lane == 0 && row < N) {
+                        const std::size_t base = local_row * SgsPerRow;
+                        #pragma unroll
+                        for (int m = 0; m < BatchM; ++m) {
+                            float sum_g = 0.0f;
+                            float sum_u = 0.0f;
+                            #pragma unroll
+                            for (std::size_t s = 0; s < SgsPerRow; ++s) {
+                                sum_g += red_slm[((base + s) * BatchM + m) * 2 + 0];
+                                sum_u += red_slm[((base + s) * BatchM + m) * 2 + 1];
+                            }
+                            const float silu_g = sum_g / (1.0f + sycl::exp(-sum_g));
+                            out[static_cast<std::size_t>(m) * N + row] = silu_g * sum_u;
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <int BatchM>
+sycl::event dispatch_gate_up_swiglu_q8_batch(
+    sycl::queue& q,
+    const float* X,
+    const std::int8_t* qs_gate,
+    const sycl::half* sc_gate,
+    const std::int8_t* qs_up,
+    const sycl::half* sc_up,
+    float* out,
+    std::size_t N,
+    std::size_t K) {
+    const bool use_slm = (static_cast<std::size_t>(BatchM) * K <= kMaxSlmFloats);
+    if (N <= 1024) {
+        return use_slm
+            ? launch_gate_up_swiglu_q8_impl<BatchM, 4, true>(q, X, qs_gate, sc_gate, qs_up, sc_up, out, N, K)
+            : launch_gate_up_swiglu_q8_impl<BatchM, 4, false>(q, X, qs_gate, sc_gate, qs_up, sc_up, out, N, K);
+    }
+    return use_slm
+        ? launch_gate_up_swiglu_q8_impl<BatchM, 1, true>(q, X, qs_gate, sc_gate, qs_up, sc_up, out, N, K)
+        : launch_gate_up_swiglu_q8_impl<BatchM, 1, false>(q, X, qs_gate, sc_gate, qs_up, sc_up, out, N, K);
+}
+
+}  // namespace
+
 sycl::event gemv_q8_arc_f32(
     sycl::queue& q,
     const float* x,
@@ -772,52 +1360,33 @@ sycl::event gemv_q8_arc_f32(
     }
     const std::int8_t* qs = W.q8_qs();
     const sycl::half* scales = W.q8_scales();
-    const std::size_t n_groups = K >> 5;
-
-    constexpr std::size_t kSgSize = 16;
-    constexpr std::size_t kSgsPerWg = 16;
-    constexpr std::size_t kWgSize = kSgSize * kSgsPerWg;
-    const std::size_t n_wgs = (N + kSgsPerWg - 1) / kSgsPerWg;
     const bool use_slm = (K <= kMaxSlmFloats);
-    const std::size_t slm_elems = use_slm ? K : 1;
 
-    return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> x_slm(sycl::range<1>(slm_elems), h);
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(n_wgs * kWgSize), sycl::range<1>(kWgSize)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const std::size_t lid = item.get_local_linear_id();
-                if (use_slm) {
-                    for (std::size_t i = lid; i < K; i += kWgSize) {
-                        x_slm[i] = x[i];
-                    }
-                    sycl::group_barrier(item.get_group());
-                }
-                const auto sg = item.get_sub_group();
-                const std::size_t row = item.get_group_linear_id() * kSgsPerWg + sg.get_group_linear_id();
-                if (row >= N) return;
-
-                const std::size_t lane = sg.get_local_linear_id();
-                const float* x_src = use_slm
-                    ? x_slm.template get_multi_ptr<sycl::access::decorated::no>().get()
-                    : x;
-                const std::int8_t* w_row = qs + row * K;
-                const sycl::half* sc_row = scales + row * n_groups;
-
-                float acc = 0.0f;
-                for (std::size_t g = 0; g < n_groups; ++g) {
-                    const float sc = static_cast<float>(sc_row[g]);
-                    const std::size_t k0 = g * 32 + lane * 2;
-                    const float d0 = static_cast<float>(w_row[k0]) * x_src[k0];
-                    const float d1 = static_cast<float>(w_row[k0 + 1]) * x_src[k0 + 1];
-                    acc = sycl::fma(d0 + d1, sc, acc);
-                }
-                const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-                if (lane == 0) {
-                    y[row] = (residual != nullptr) ? (sum + residual[row]) : sum;
-                }
-            });
-    });
+    // Small-N Split-K paths saturate all 96 EUs on hc_down_inject (260), ssm_beta_alpha (64),
+    // indexer.k_proj (128), attn_k/v (512), and shexp (512)!
+    if (N <= 384) {
+        return use_slm
+            ? launch_gemv_q8_split_k<16, true>(q, x, qs, scales, y, residual, N, K)
+            : launch_gemv_q8_split_k<16, false>(q, x, qs, scales, y, residual, N, K);
+    }
+    if (N <= 1024) {
+        return use_slm
+            ? launch_gemv_q8_split_k<4, true>(q, x, qs, scales, y, residual, N, K)
+            : launch_gemv_q8_split_k<4, false>(q, x, qs, scales, y, residual, N, K);
+    }
+    if (N >= 16384) {
+        return use_slm
+            ? launch_gemv_q8_multi_row<4, true>(q, x, qs, scales, y, residual, N, K)
+            : launch_gemv_q8_multi_row<4, false>(q, x, qs, scales, y, residual, N, K);
+    }
+    if (N >= 4096) {
+        return use_slm
+            ? launch_gemv_q8_multi_row<2, true>(q, x, qs, scales, y, residual, N, K)
+            : launch_gemv_q8_multi_row<2, false>(q, x, qs, scales, y, residual, N, K);
+    }
+    return use_slm
+        ? launch_gemv_q8_multi_row<1, true>(q, x, qs, scales, y, residual, N, K)
+        : launch_gemv_q8_multi_row<1, false>(q, x, qs, scales, y, residual, N, K);
 }
 
 sycl::event gemv_q8_arc_small_m_f32(
@@ -836,45 +1405,48 @@ sycl::event gemv_q8_arc_small_m_f32(
     }
     const std::int8_t* qs = W.q8_qs();
     const sycl::half* scales = W.q8_scales();
-    const std::size_t n_groups = K >> 5;
+    switch (M) {
+        case 2: return dispatch_gemv_q8_small_m_batch<2>(q, X, qs, scales, Y, residual, N, K);
+        case 3: return dispatch_gemv_q8_small_m_batch<3>(q, X, qs, scales, Y, residual, N, K);
+        case 4: return dispatch_gemv_q8_small_m_batch<4>(q, X, qs, scales, Y, residual, N, K);
+        case 5: return dispatch_gemv_q8_small_m_batch<5>(q, X, qs, scales, Y, residual, N, K);
+        case 6: return dispatch_gemv_q8_small_m_batch<6>(q, X, qs, scales, Y, residual, N, K);
+        case 7: return dispatch_gemv_q8_small_m_batch<7>(q, X, qs, scales, Y, residual, N, K);
+        case 8: return dispatch_gemv_q8_small_m_batch<8>(q, X, qs, scales, Y, residual, N, K);
+        default:
+            throw std::invalid_argument("gemv_q8_arc_small_m_f32 supports 2 <= M <= 8.");
+    }
+}
 
-    constexpr std::size_t kSgSize = 16;
-    constexpr std::size_t kSgsPerWg = 16;
-    constexpr std::size_t kWgSize = kSgSize * kSgsPerWg;
-    const std::size_t n_wgs = (N + kSgsPerWg - 1) / kSgsPerWg;
-
-    return q.submit([&](sycl::handler& h) {
-        h.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(n_wgs * kWgSize), sycl::range<1>(kWgSize)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const auto sg = item.get_sub_group();
-                const std::size_t row = item.get_group_linear_id() * kSgsPerWg + sg.get_group_linear_id();
-                if (row >= N) return;
-
-                const std::size_t lane = sg.get_local_linear_id();
-                const std::int8_t* w_row = qs + row * K;
-                const sycl::half* sc_row = scales + row * n_groups;
-
-                float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                for (std::size_t g = 0; g < n_groups; ++g) {
-                    const float sc = static_cast<float>(sc_row[g]);
-                    const std::size_t k0 = g * 32 + lane * 2;
-                    const float w0 = static_cast<float>(w_row[k0]) * sc;
-                    const float w1 = static_cast<float>(w_row[k0 + 1]) * sc;
-                    for (std::size_t m = 0; m < M; ++m) {
-                        const float* xm = X + m * K + k0;
-                        acc[m] = sycl::fma(w0, xm[0], sycl::fma(w1, xm[1], acc[m]));
-                    }
-                }
-                for (std::size_t m = 0; m < M; ++m) {
-                    const float sum = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                    if (lane == 0) {
-                        const std::size_t out_idx = m * N + row;
-                        Y[out_idx] = (residual != nullptr) ? (sum + residual[out_idx]) : sum;
-                    }
-                }
-            });
-    });
+sycl::event gate_up_swiglu_q8_arc_f32(
+    sycl::queue& q,
+    const float* X,
+    const TensorView& W_gate,
+    const TensorView& W_up,
+    float* out,
+    std::size_t M,
+    std::size_t N,
+    std::size_t K) {
+    if (M == 0 || N == 0 || K == 0) return sycl::event{};
+    if (!is_q8_dtype(W_gate.dtype) || !is_q8_dtype(W_up.dtype) || (K % 32) != 0 || M > 8) {
+        throw std::invalid_argument("gate_up_swiglu_q8_arc_f32 requires Q8_ARC_G32, K%32==0, 1<=M<=8.");
+    }
+    const std::int8_t* g_qs = W_gate.q8_qs();
+    const sycl::half* g_sc = W_gate.q8_scales();
+    const std::int8_t* u_qs = W_up.q8_qs();
+    const sycl::half* u_sc = W_up.q8_scales();
+    switch (M) {
+        case 1: return dispatch_gate_up_swiglu_q8_batch<1>(q, X, g_qs, g_sc, u_qs, u_sc, out, N, K);
+        case 2: return dispatch_gate_up_swiglu_q8_batch<2>(q, X, g_qs, g_sc, u_qs, u_sc, out, N, K);
+        case 3: return dispatch_gate_up_swiglu_q8_batch<3>(q, X, g_qs, g_sc, u_qs, u_sc, out, N, K);
+        case 4: return dispatch_gate_up_swiglu_q8_batch<4>(q, X, g_qs, g_sc, u_qs, u_sc, out, N, K);
+        case 5: return dispatch_gate_up_swiglu_q8_batch<5>(q, X, g_qs, g_sc, u_qs, u_sc, out, N, K);
+        case 6: return dispatch_gate_up_swiglu_q8_batch<6>(q, X, g_qs, g_sc, u_qs, u_sc, out, N, K);
+        case 7: return dispatch_gate_up_swiglu_q8_batch<7>(q, X, g_qs, g_sc, u_qs, u_sc, out, N, K);
+        case 8: return dispatch_gate_up_swiglu_q8_batch<8>(q, X, g_qs, g_sc, u_qs, u_sc, out, N, K);
+        default:
+            throw std::invalid_argument("gate_up_swiglu_q8_arc_f32 supports 1 <= M <= 8.");
+    }
 }
 
 }  // namespace iearc::kernels

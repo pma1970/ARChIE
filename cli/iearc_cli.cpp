@@ -150,7 +150,14 @@ int main(int argc, char** argv) {
 
         auto file = iearc::Q4ArcFile::open(model_path);
         auto tokenizer = iearc::BpeTokenizer::from_q4arc(file);
-        iearc::Qwen35Model model(ctx, file, prefill_chunk, weight_kind, &tracker, ple_gguf_path);
+        const auto pre_cfg = iearc::Qwen35Model::parse_config(file);
+        const auto pre_state_cfg = pre_cfg.to_state_config(max_seq);
+        const std::uint64_t cli_headroom =
+            pre_state_cfg.estimate_state_bytes() +
+            (enable_speculative ? pre_state_cfg.estimate_spec_checkpoint_bytes(4) : 0ULL) +
+            (mmproj_path.empty() ? 0ULL : (200ULL * 1024ULL * 1024ULL)) +
+            (450ULL * 1024ULL * 1024ULL);
+        iearc::Qwen35Model model(ctx, file, prefill_chunk, weight_kind, &tracker, ple_gguf_path, cli_headroom);
         iearc::vision::QwenVisionEncoder vision_enc;
         if (!mmproj_path.empty()) {
             vision_enc = iearc::vision::QwenVisionEncoder::load_gguf(ctx, mmproj_path, &tracker);

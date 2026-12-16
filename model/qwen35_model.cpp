@@ -194,7 +194,18 @@ inline void cpu_pause() noexcept {
 #endif
 }
 
-// Fast AVX2-vectorizable Q4_ARC dot product directly on zero-copy mmap pointers
+#ifdef __AVX2__
+inline float hsum256_ps(__m256 v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 0x55));
+    return _mm_cvtss_f32(sum);
+}
+#endif
+
+// Explicit AVX2+FMA Q4_ARC dot product directly on zero-copy mmap pointers
 template <std::uint32_t GroupSize>
 inline float dot_q4_row_cpu(
     const std::uint8_t* __restrict qs_row,
@@ -203,6 +214,58 @@ inline float dot_q4_row_cpu(
     const float* __restrict x,
     std::size_t K) noexcept {
     const std::size_t n_sb = K >> 5;
+#ifdef __AVX2__
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i eight = _mm256_set1_epi32(8);
+    __m256 total_v = _mm256_setzero_ps();
+
+    if constexpr (GroupSize == 128) {
+        const std::size_t n_g128 = n_sb >> 2;
+        for (std::size_t g = 0; g < n_g128; ++g) {
+            const __m256 sc_v = _mm256_set1_ps(lut[sc_u16[g]]);
+            __m256 grp_acc = _mm256_setzero_ps();
+            for (std::size_t s = 0; s < 4; ++s) {
+                const std::size_t sb = g * 4 + s;
+                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs_row + sb * 16));
+                const __m128i lo_u8 = _mm_and_si128(bytes, mask0f);
+                const __m128i hi_u8 = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f);
+
+                const __m256 w_lo0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(lo_u8), eight));
+                const __m256 w_lo1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(lo_u8, 8)), eight));
+                const __m256 w_hi0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(hi_u8), eight));
+                const __m256 w_hi1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(hi_u8, 8)), eight));
+
+                const float* x0 = x + sb * 32;
+                grp_acc = _mm256_fmadd_ps(w_lo0, _mm256_loadu_ps(x0), grp_acc);
+                grp_acc = _mm256_fmadd_ps(w_lo1, _mm256_loadu_ps(x0 + 8), grp_acc);
+                grp_acc = _mm256_fmadd_ps(w_hi0, _mm256_loadu_ps(x0 + 16), grp_acc);
+                grp_acc = _mm256_fmadd_ps(w_hi1, _mm256_loadu_ps(x0 + 24), grp_acc);
+            }
+            total_v = _mm256_fmadd_ps(grp_acc, sc_v, total_v);
+        }
+        return hsum256_ps(total_v);
+    } else {
+        for (std::size_t sb = 0; sb < n_sb; ++sb) {
+            const __m256 sc_v = _mm256_set1_ps(lut[sc_u16[sb]]);
+            const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs_row + sb * 16));
+            const __m128i lo_u8 = _mm_and_si128(bytes, mask0f);
+            const __m128i hi_u8 = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f);
+
+            const __m256 w_lo0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(lo_u8), eight));
+            const __m256 w_lo1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(lo_u8, 8)), eight));
+            const __m256 w_hi0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(hi_u8), eight));
+            const __m256 w_hi1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(hi_u8, 8)), eight));
+
+            const float* x0 = x + sb * 32;
+            __m256 acc = _mm256_mul_ps(w_lo0, _mm256_loadu_ps(x0));
+            acc = _mm256_fmadd_ps(w_lo1, _mm256_loadu_ps(x0 + 8), acc);
+            acc = _mm256_fmadd_ps(w_hi0, _mm256_loadu_ps(x0 + 16), acc);
+            acc = _mm256_fmadd_ps(w_hi1, _mm256_loadu_ps(x0 + 24), acc);
+            total_v = _mm256_fmadd_ps(acc, sc_v, total_v);
+        }
+        return hsum256_ps(total_v);
+    }
+#else
     float total = 0.0f;
     for (std::size_t sb = 0; sb < n_sb; ++sb) {
         const float sc = lut[sc_u16[(GroupSize == 32) ? sb : (sb >> 2)]];
@@ -219,6 +282,7 @@ inline float dot_q4_row_cpu(
         total += acc * sc;
     }
     return total;
+#endif
 }
 
 template <std::uint32_t GroupSize>
@@ -233,6 +297,83 @@ inline void dot_q4_gate_up_row_cpu(
     float& out_g,
     float& out_u) noexcept {
     const std::size_t n_sb = K >> 5;
+#ifdef __AVX2__
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i eight = _mm256_set1_epi32(8);
+    __m256 tg_v = _mm256_setzero_ps();
+    __m256 tu_v = _mm256_setzero_ps();
+
+    if constexpr (GroupSize == 128) {
+        const std::size_t n_g128 = n_sb >> 2;
+        for (std::size_t g = 0; g < n_g128; ++g) {
+            const __m256 sg_v = _mm256_set1_ps(lut[sc_g_u16[g]]);
+            const __m256 su_v = _mm256_set1_ps(lut[sc_u_u16[g]]);
+            __m256 ag = _mm256_setzero_ps();
+            __m256 au = _mm256_setzero_ps();
+            for (std::size_t s = 0; s < 4; ++s) {
+                const std::size_t sb = g * 4 + s;
+                const float* x0 = x + sb * 32;
+                const __m256 xv0 = _mm256_loadu_ps(x0);
+                const __m256 xv1 = _mm256_loadu_ps(x0 + 8);
+                const __m256 xv2 = _mm256_loadu_ps(x0 + 16);
+                const __m256 xv3 = _mm256_loadu_ps(x0 + 24);
+
+                const __m128i bg = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs_g + sb * 16));
+                const __m128i gl = _mm_and_si128(bg, mask0f);
+                const __m128i gh = _mm_and_si128(_mm_srli_epi16(bg, 4), mask0f);
+                ag = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(gl), eight)), xv0, ag);
+                ag = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(gl, 8)), eight)), xv1, ag);
+                ag = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(gh), eight)), xv2, ag);
+                ag = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(gh, 8)), eight)), xv3, ag);
+
+                const __m128i bu = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs_u + sb * 16));
+                const __m128i ul = _mm_and_si128(bu, mask0f);
+                const __m128i uh = _mm_and_si128(_mm_srli_epi16(bu, 4), mask0f);
+                au = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(ul), eight)), xv0, au);
+                au = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ul, 8)), eight)), xv1, au);
+                au = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(uh), eight)), xv2, au);
+                au = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(uh, 8)), eight)), xv3, au);
+            }
+            tg_v = _mm256_fmadd_ps(ag, sg_v, tg_v);
+            tu_v = _mm256_fmadd_ps(au, su_v, tu_v);
+        }
+        out_g = hsum256_ps(tg_v);
+        out_u = hsum256_ps(tu_v);
+        return;
+    } else {
+        for (std::size_t sb = 0; sb < n_sb; ++sb) {
+            const __m256 sg_v = _mm256_set1_ps(lut[sc_g_u16[sb]]);
+            const __m256 su_v = _mm256_set1_ps(lut[sc_u_u16[sb]]);
+            const float* x0 = x + sb * 32;
+            const __m256 xv0 = _mm256_loadu_ps(x0);
+            const __m256 xv1 = _mm256_loadu_ps(x0 + 8);
+            const __m256 xv2 = _mm256_loadu_ps(x0 + 16);
+            const __m256 xv3 = _mm256_loadu_ps(x0 + 24);
+
+            const __m128i bg = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs_g + sb * 16));
+            const __m128i gl = _mm_and_si128(bg, mask0f);
+            const __m128i gh = _mm_and_si128(_mm_srli_epi16(bg, 4), mask0f);
+            __m256 ag = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(gl), eight)), xv0);
+            ag = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(gl, 8)), eight)), xv1, ag);
+            ag = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(gh), eight)), xv2, ag);
+            ag = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(gh, 8)), eight)), xv3, ag);
+
+            const __m128i bu = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs_u + sb * 16));
+            const __m128i ul = _mm_and_si128(bu, mask0f);
+            const __m128i uh = _mm_and_si128(_mm_srli_epi16(bu, 4), mask0f);
+            __m256 au = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(ul), eight)), xv0);
+            au = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ul, 8)), eight)), xv1, au);
+            au = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(uh), eight)), xv2, au);
+            au = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(uh, 8)), eight)), xv3, au);
+
+            tg_v = _mm256_fmadd_ps(ag, sg_v, tg_v);
+            tu_v = _mm256_fmadd_ps(au, su_v, tu_v);
+        }
+        out_g = hsum256_ps(tg_v);
+        out_u = hsum256_ps(tu_v);
+        return;
+    }
+#else
     float tg = 0.0f;
     float tu = 0.0f;
     for (std::size_t sb = 0; sb < n_sb; ++sb) {
@@ -260,6 +401,7 @@ inline void dot_q4_gate_up_row_cpu(
     }
     out_g = tg;
     out_u = tu;
+#endif
 }
 
 // Unified linear dispatch (Q4_ARC or FP16 verification fallback)
@@ -313,17 +455,21 @@ struct Qwen35Model::CpuMoEPool {
             for (std::size_t i = 0; i < n_tasks; ++i) fn(i);
             return;
         }
-        task_fn_ = [&](std::size_t tid) {
-            for (std::size_t i = tid; i < n_tasks; i += n_threads_) {
+        // Dynamic atomic work-stealing eliminates P-core vs E-core/LP-E tail stragglers on Intel Core Ultra!
+        next_task_.store(0, std::memory_order_relaxed);
+        task_fn_ = [&]() {
+            while (true) {
+                const std::size_t i = next_task_.fetch_add(1, std::memory_order_relaxed);
+                if (i >= n_tasks) break;
                 fn(i);
             }
         };
         done_count_.store(0, std::memory_order_relaxed);
         epoch_.fetch_add(1, std::memory_order_release);
-        task_fn_(0);
+        task_fn_();
         int spins = 0;
         while (done_count_.load(std::memory_order_acquire) < n_threads_ - 1) {
-            if (++spins < 4000) cpu_pause();
+            if (++spins < 2000) cpu_pause();
             else std::this_thread::yield();
         }
     }
@@ -331,20 +477,20 @@ struct Qwen35Model::CpuMoEPool {
     std::size_t num_threads() const noexcept { return n_threads_; }
 
 private:
-    void worker_loop(std::size_t tid) {
+    void worker_loop(std::size_t) {
         std::uint64_t seen = 0;
         while (true) {
             int spins = 0;
             std::uint64_t cur = epoch_.load(std::memory_order_acquire);
             while (cur == seen) {
                 if (stop_.load(std::memory_order_acquire)) return;
-                if (++spins < 4000) cpu_pause();
+                if (++spins < 2000) cpu_pause();
                 else std::this_thread::yield();
                 cur = epoch_.load(std::memory_order_acquire);
             }
             if (stop_.load(std::memory_order_acquire)) return;
             seen = cur;
-            task_fn_(tid);
+            task_fn_();
             done_count_.fetch_add(1, std::memory_order_release);
         }
     }
@@ -352,9 +498,10 @@ private:
     std::size_t n_threads_;
     std::vector<std::thread> workers_;
     std::atomic<std::uint64_t> epoch_{0};
+    std::atomic<std::size_t> next_task_{0};
     std::atomic<std::size_t> done_count_{0};
     std::atomic<bool> stop_{false};
-    std::function<void(std::size_t)> task_fn_;
+    std::function<void()> task_fn_;
 };
 
 Qwen35Model::~Qwen35Model() = default;
@@ -1121,8 +1268,13 @@ void Qwen35Model::forward_chunk(
                 const std::size_t dn_exp_qs = H * dn_row_qs;
                 const std::size_t dn_exp_sc = H * dn_row_sc;
 
-                // Stage A: Parallel Gate+Up+SwiGLU over all (m, k) pairs (M*top_k tasks)
-                cpu_moe_pool_->parallel_for(M * top_k, [&](std::size_t mk) {
+                // Stage A: Fine-grained dynamic parallel Gate+Up+SwiGLU across all (m, k, row_tile)
+                constexpr std::size_t kGateTile = 64;
+                const std::size_t gate_tiles = (inter + kGateTile - 1) / kGateTile;
+                cpu_moe_pool_->parallel_for(M * top_k * gate_tiles, [&](std::size_t task_id) {
+                    const std::size_t mk = task_id / gate_tiles;
+                    const std::size_t r0 = (task_id % gate_tiles) * kGateTile;
+                    const std::size_t r1 = std::min(r0 + kGateTile, inter);
                     const std::size_t m = mk / top_k;
                     const std::size_t e = static_cast<std::size_t>(topk_ids[mk]);
                     const float* xm = x_in + m * H;
@@ -1131,7 +1283,7 @@ void Qwen35Model::forward_chunk(
                     const std::uint16_t* eg_sc = g_sc + e * gu_exp_sc;
                     const std::uint8_t* eu_qs = u_qs + e * gu_exp_qs;
                     const std::uint16_t* eu_sc = u_sc + e * gu_exp_sc;
-                    for (std::size_t r = 0; r < inter; ++r) {
+                    for (std::size_t r = r0; r < r1; ++r) {
                         float vg = 0.0f, vu = 0.0f;
                         if (is_g32) {
                             dot_q4_gate_up_row_cpu<32>(
@@ -1146,8 +1298,8 @@ void Qwen35Model::forward_chunk(
                     }
                 });
 
-                // Stage B: Parallel Down+Weighted Accumulate split across output row tiles
-                constexpr std::size_t kRowTile = 64;
+                // Stage B: Fine-grained dynamic parallel Down+Weighted Accumulate across output row tiles
+                constexpr std::size_t kRowTile = 32;
                 const std::size_t row_tiles = (H + kRowTile - 1) / kRowTile;
                 cpu_moe_pool_->parallel_for(M * row_tiles, [&](std::size_t mt) {
                     const std::size_t m = mt / row_tiles;
@@ -1177,9 +1329,14 @@ void Qwen35Model::forward_chunk(
             // 2) Shared expert with sigmoid scalar gate accumulated into x
             const auto t_sh0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
             if (!fuse_shexp) {
-                linear_f32(q, x_norm, lw.ffn_gate_shexp, ffn_gate, M, sh_I, H);
-                linear_f32(q, x_norm, lw.ffn_up_shexp, ffn_up, M, sh_I, H);
-                kernels::swiglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * sh_I);
+                if (M <= 8 && is_q8_dtype(lw.ffn_gate_shexp.dtype) && is_q8_dtype(lw.ffn_up_shexp.dtype)) {
+                    kernels::gate_up_swiglu_q8_arc_f32(
+                        q, x_norm, lw.ffn_gate_shexp, lw.ffn_up_shexp, ffn_gate, M, sh_I, H);
+                } else {
+                    linear_f32(q, x_norm, lw.ffn_gate_shexp, ffn_gate, M, sh_I, H);
+                    linear_f32(q, x_norm, lw.ffn_up_shexp, ffn_up, M, sh_I, H);
+                    kernels::swiglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * sh_I);
+                }
             }
             linear_f32(q, ffn_gate, lw.ffn_down_shexp, moe_shexp_out_.as<float>(), M, H, sh_I);
             kernels::moe_add_gated_shared_expert_f32(

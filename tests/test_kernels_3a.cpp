@@ -566,6 +566,112 @@ int test_q8_arc_correctness(iearc::DeviceContext& ctx) {
               << " smallM5=" << e5.max_abs << " dpas=" << ed.max_abs << " fb=" << ef.max_abs << "\n";
     REQUIRE(e1.max_abs < 1e-4f && e5.max_abs < 1e-4f && ed.max_abs < 0.03f && ef.max_abs < 1e-4f,
             "Q8_ARC_G32 kernel mismatch vs CPU FP32");
+
+    // Helper to build a Q8_ARC_G32 tensor + exact FP32 dequantized reference
+    auto make_q8 = [&](std::size_t n_rows, std::size_t n_cols, std::uint32_t seed,
+                       iearc::TensorView& out_view, std::vector<float>& out_deq) {
+        const std::size_t sz = n_rows * n_cols;
+        const std::size_t ng = sz / 32;
+        const std::size_t tb = iearc::tensor_storage_bytes(iearc::DType::Q8_ARC_G32, sz);
+        auto buf = iearc::UsmBuffer::allocate(ctx, tb, iearc::AllocKind::Shared);
+        std::vector<float> tmp(sz);
+        fill_deterministic(tmp.data(), sz, 1.2f, seed);
+        auto* q_ptr = buf.as<std::int8_t>();
+        auto* s_ptr = reinterpret_cast<sycl::half*>(buf.as<std::uint8_t>() + iearc::q8_scales_offset(sz));
+        out_deq.resize(sz);
+        for (std::size_t g = 0; g < ng; ++g) {
+            float am = 0.0f;
+            for (std::size_t j = 0; j < 32; ++j) am = std::max(am, std::fabs(tmp[g * 32 + j]));
+            const sycl::half sh(am > 0.0f ? (am / 127.0f) : 1.0f);
+            s_ptr[g] = sh;
+            const float sf = static_cast<float>(sh);
+            for (std::size_t j = 0; j < 32; ++j) {
+                const int qv = std::clamp(static_cast<int>(std::lround(tmp[g * 32 + j] / sf)), -127, 127);
+                q_ptr[g * 32 + j] = static_cast<std::int8_t>(qv);
+                out_deq[g * 32 + j] = static_cast<float>(qv) * sf;
+            }
+        }
+        out_view = iearc::TensorView{};
+        out_view.dtype = iearc::DType::Q8_ARC_G32;
+        out_view.ndim = 2;
+        out_view.shape = {n_rows, n_cols, 1, 1};
+        out_view.data = buf.data();
+        out_view.byte_size = tb;
+        return buf;
+    };
+
+    // Test every Q8_ARC_G32 dispatch branch: Split-K(16), Split-K(4), 1-row, 2-row, 4-row + tail32 (K%64!=0)
+    struct ShapeCase { std::size_t m, n, k; const char* tag; };
+    const ShapeCase cases[] = {
+        {5,   260,  512, "split16_hc_down"},
+        {5,   512,  512, "split4_shexp"},
+        {5,  2048,  256, "row1_ssm_out"},
+        {3,  4096,  128, "row2_hc_up"},
+        {2, 16384,   96, "row4_tail32_lmhead"},
+    };
+    for (std::size_t ci = 0; ci < std::size(cases); ++ci) {
+        const auto& cs = cases[ci];
+        iearc::TensorView Wt{};
+        std::vector<float> w_ref;
+        auto w_mem = make_q8(cs.n, cs.k, 800 + static_cast<std::uint32_t>(ci * 7), Wt, w_ref);
+        auto Xt = iearc::UsmBuffer::allocate(ctx, cs.m * cs.k * sizeof(float));
+        auto Rt = iearc::UsmBuffer::allocate(ctx, cs.m * cs.n * sizeof(float));
+        auto Ym1 = iearc::UsmBuffer::allocate(ctx, cs.n * sizeof(float));
+        auto Ymm = iearc::UsmBuffer::allocate(ctx, cs.m * cs.n * sizeof(float));
+        fill_deterministic(Xt.as<float>(), cs.m * cs.k, 0.8f, 810 + static_cast<std::uint32_t>(ci));
+        fill_deterministic(Rt.as<float>(), cs.m * cs.n, 0.3f, 820 + static_cast<std::uint32_t>(ci));
+
+        iearc::kernels::gemv_q8_arc_f32(q, Xt.as<float>(), Wt, Ym1.as<float>(), cs.n, cs.k, Rt.as<float>()).wait_and_throw();
+        iearc::kernels::gemv_q8_arc_small_m_f32(q, Xt.as<float>(), Wt, Ymm.as<float>(), cs.m, cs.n, cs.k, Rt.as<float>()).wait_and_throw();
+
+        std::vector<float> r_all(cs.m * cs.n, 0.0f);
+        for (std::size_t m = 0; m < cs.m; ++m) {
+            for (std::size_t n = 0; n < cs.n; ++n) {
+                double acc = Rt.as<float>()[m * cs.n + n];
+                for (std::size_t k = 0; k < cs.k; ++k) acc += Xt.as<float>()[m * cs.k + k] * w_ref[n * cs.k + k];
+                r_all[m * cs.n + n] = static_cast<float>(acc);
+            }
+        }
+        const auto err1 = compare_f32(Ym1.as<float>(), r_all.data(), cs.n);
+        const auto errm = compare_f32(Ymm.as<float>(), r_all.data(), cs.m * cs.n);
+        std::cout << "[TEST] Q8 branch " << cs.tag << " | m1=" << err1.max_abs << " mm=" << errm.max_abs << "\n";
+        REQUIRE(err1.max_abs < 2e-4f && errm.max_abs < 2e-4f, "Q8_ARC_G32 branch mismatch vs CPU FP32");
+    }
+
+    // Test fused gate_up_swiglu_q8_arc_f32 (M=1 and M=5, Split-K4 N=512 + tail32 K=96)
+    for (std::size_t test_k : {std::size_t(512), std::size_t(96)}) {
+        const std::size_t sn = 512;
+        const std::size_t sm = 5;
+        iearc::TensorView Wg{}, Wu{};
+        std::vector<float> wg_ref, wu_ref;
+        auto bg = make_q8(sn, test_k, 850 + static_cast<std::uint32_t>(test_k), Wg, wg_ref);
+        auto bu = make_q8(sn, test_k, 860 + static_cast<std::uint32_t>(test_k), Wu, wu_ref);
+        auto Xs = iearc::UsmBuffer::allocate(ctx, sm * test_k * sizeof(float));
+        auto O1 = iearc::UsmBuffer::allocate(ctx, sn * sizeof(float));
+        auto O5 = iearc::UsmBuffer::allocate(ctx, sm * sn * sizeof(float));
+        fill_deterministic(Xs.as<float>(), sm * test_k, 0.5f, 870 + static_cast<std::uint32_t>(test_k));
+
+        iearc::kernels::gate_up_swiglu_q8_arc_f32(q, Xs.as<float>(), Wg, Wu, O1.as<float>(), 1, sn, test_k).wait_and_throw();
+        iearc::kernels::gate_up_swiglu_q8_arc_f32(q, Xs.as<float>(), Wg, Wu, O5.as<float>(), sm, sn, test_k).wait_and_throw();
+
+        std::vector<float> r_sw(sm * sn, 0.0f);
+        for (std::size_t m = 0; m < sm; ++m) {
+            for (std::size_t n = 0; n < sn; ++n) {
+                double ag = 0.0, au = 0.0;
+                for (std::size_t k = 0; k < test_k; ++k) {
+                    const double xv = Xs.as<float>()[m * test_k + k];
+                    ag += xv * wg_ref[n * test_k + k];
+                    au += xv * wu_ref[n * test_k + k];
+                }
+                const double silu = ag / (1.0 + std::exp(-ag));
+                r_sw[m * sn + n] = static_cast<float>(silu * au);
+            }
+        }
+        const auto es1 = compare_f32(O1.as<float>(), r_sw.data(), sn);
+        const auto es5 = compare_f32(O5.as<float>(), r_sw.data(), sm * sn);
+        std::cout << "[TEST] Q8 gate_up_swiglu K=" << test_k << " | m1=" << es1.max_abs << " m5=" << es5.max_abs << "\n";
+        REQUIRE(es1.max_abs < 5e-4f && es5.max_abs < 5e-4f, "gate_up_swiglu_q8_arc_f32 mismatch vs CPU FP32");
+    }
     return 0;
 }
 

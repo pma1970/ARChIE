@@ -10,8 +10,8 @@ A minimal, modular, high-performance **C++20 / SYCL (Intel oneAPI)** LLM inferen
 
 - **Native Intel Arc SYCL Kernels (Level Zero + AOT `ptl-h`)**
   - Hardware **XMX / DPAS (`joint_matrix`)** prefill GEMM (`Q4_ARC_G32`, `Q4_ARC_G128`, `Q8_ARC_G32`).
-  - Coalesced **SIMD16** decode GEMV + small-batch (`M = 2..8`) speculative verification GEMV reading weights from DRAM once.
-  - Fused SLM kernels: `RMSNorm + Q4 GEMV`, `RMSNorm + Dual Gate/Up + SwiGLU`, `Per-Head RMSNorm + Partial NeoX / 3D IMRoPE + FP16 KV Cache Write`, **Head-Sharing Split-KV FlashDecoding** (`M = 1`), and fused **Gated DeltaNet** (`128×128` recurrent state in Xe2 GRF registers).
+  - Coalesced **SIMD16** decode GEMV (`Q4_ARC` + vectorized Split-K/multi-row `Q8_ARC_G32`) + small-batch (`M = 2..8`) speculative verification GEMV reading weights from DRAM once.
+  - Fused SLM kernels: `RMSNorm + Q4 GEMV`, `RMSNorm + Dual Gate/Up + SwiGLU`, fused `Q8_ARC_G32` Shared Expert `Gate/Up + SwiGLU`, `Per-Head RMSNorm + Partial NeoX / 3D IMRoPE + FP16 KV Cache Write`, **Head-Sharing Split-KV FlashDecoding** (`M = 1`), and fused **Gated DeltaNet** (`128×128` recurrent state in Xe2 GRF registers).
   - Every GPU kernel is verified against an FP32 CPU reference via **CTest (`10/10` test suites)**.
 - **Full Qwen 4 (`qwen4exp`) & Qwen 3.5 Support**
   - **4-stream mHC Hyper-Connections** (`hc=4, low_rank=256`).
@@ -42,7 +42,8 @@ A minimal, modular, high-performance **C++20 / SYCL (Intel oneAPI)** LLM inferen
 | `Qwen3.5-9B` | `Q4_ARC_G32` | — | **31.49 tok/s** | — | 5.2 GiB |
 | `Qwen3.5-35B-A3B` (MoE 256×8) | `Q4_ARC_G128` | 180.4 tok/s | **36.95 tok/s** | **44.15 tok/s** | 15.34 GiB |
 | `Qwen4-35B-A3B` (`qwen4exp` + PLE + QSA) | `q4_g128` | 151.3 tok/s | **33.14 tok/s** | **46.30 tok/s** | 15.56 GiB |
-| `Qwen4-35B-A3B` (`qwen4exp` + PLE + QSA) | **`q4_g128_hq`** (`Q8_ARC_G32` sensitive) | ~145 tok/s | **~25–29 tok/s** | **~35–42 tok/s** | 14.75 GiB |
+| `Qwen4-35B-A3B` (`qwen4exp` + PLE + QSA) | **`q4_g128_hq`** (`Q8_ARC_G32` sensitive, CLI 4K) | 136.8 tok/s | **23.43 tok/s** | **35.40 tok/s** (`108.3 GB/s`) | 15.72–15.97 GiB |
+| `Qwen4-35B-A3B` (`iearc_server` 16K + PLE + Vision) | **`q4_g128_hq`** (`Q8_ARC_G32` sensitive) | — | **22.12 tok/s** | **28.46 tok/s** (cached code) | < 15.9 GiB |
 
 ---
 

@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -109,10 +110,12 @@ public:
 
     // Runs a chunked prefill or single-token decode forward pass and returns a host-readable
     // pointer to the last token's logits [vocab_size] (zero-copy USM Shared buffer).
+    // If `on_chunk_done` returns false between prefill chunks, aborts early and returns nullptr.
     const float* forward(
         const std::int32_t* token_ids,
         std::size_t n_tokens,
-        HybridSequenceState& state);
+        HybridSequenceState& state,
+        const std::function<bool()>& on_chunk_done = {});
 
     // Multimodal chunked prefill: tokens where `is_custom_mask[t] != 0` inject
     // `custom_embd_override + t * hidden_size` directly in place of `token_embd[token_ids[t]]`
@@ -124,7 +127,8 @@ public:
         const std::uint8_t* is_custom_mask,
         std::size_t n_tokens,
         HybridSequenceState& state,
-        const std::int32_t* mrope_pos_override = nullptr);
+        const std::int32_t* mrope_pos_override = nullptr,
+        const std::function<bool()>& on_chunk_done = {});
 
     // Speculative verification forward pass (1 <= n_tokens <= kMaxVerifyTokens):
     // Evaluates all `n_tokens` in ONE batched pass (reading weights once!), records optional

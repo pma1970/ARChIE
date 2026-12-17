@@ -339,6 +339,16 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
 
         int nodelay = 1;
         ::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+#ifdef _WIN32
+        DWORD sock_timeout_ms = 15000;
+        ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&sock_timeout_ms), sizeof(sock_timeout_ms));
+        ::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sock_timeout_ms), sizeof(sock_timeout_ms));
+#else
+        timeval sock_tv{};
+        sock_tv.tv_sec = 15;
+        ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &sock_tv, sizeof(sock_tv));
+        ::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &sock_tv, sizeof(sock_tv));
+#endif
 
         HttpRequest req;
         if (!read_http_request(client, req)) {
@@ -492,6 +502,40 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const std::string comp_id = "chatcmpl-iearc-" + std::to_string(metrics_.total_requests);
                 const std::int64_t created = unix_timestamp();
 
+                // Send SSE headers immediately BEFORE prefill/prefix-cache so HTTP clients never hit headersTimeout!
+                if (stream && !send_sse_headers(client)) {
+                    close_socket(client);
+                    continue;
+                }
+
+                // Periodic W3C SSE keepalive comment (`: keepalive\n\n`) every 3s prevents Node.js/undici
+                // UND_ERR_BODY_TIMEOUT during long prefills or large <tool_call> file writes, AND detects dead sockets!
+                auto last_sse_send = std::chrono::steady_clock::now();
+                bool aborted = false;
+                auto send_sse_bytes = [&](std::string_view payload) -> bool {
+                    if (!send_all(client, payload)) {
+                        aborted = true;
+                        return false;
+                    }
+                    last_sse_send = std::chrono::steady_clock::now();
+                    return true;
+                };
+                auto keepalive_and_check = [&]() -> bool {
+                    if (stop_flag.load(std::memory_order_relaxed) || is_client_disconnected(client)) {
+                        aborted = true;
+                        return false;
+                    }
+                    if (stream) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sse_send).count() >= 3000) {
+                            if (!send_sse_bytes(": keepalive\n\n")) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                };
+
                 // Prefix State Cache lookup / save (skip full-prompt restore if images exist, system prefix still hits!)
                 state_.clear(ctx_.queue());
                 std::size_t cached_prefix = 0;
@@ -512,20 +556,27 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                                 }
                             }
                             if (matches) {
-                                model_.forward(sys_toks.data(), sys_toks.size(), state_);
-                                prefix_cache_.save(ctx_.queue(), sys_toks, state_);
-                                cached_prefix = sys_toks.size();
+                                const float* sys_ok = model_.forward(
+                                    sys_toks.data(), sys_toks.size(), state_, keepalive_and_check);
+                                if (sys_ok != nullptr) {
+                                    prefix_cache_.save(ctx_.queue(), sys_toks, state_);
+                                    cached_prefix = sys_toks.size();
+                                } else {
+                                    aborted = true;
+                                }
                             }
                         }
                     }
                 }
 
-                if (stream && !send_sse_headers(client)) {
+                if (aborted) {
+                    ++metrics_.aborted_requests;
+                    log_msg(LogLevel::Info, "server", "POST /v1/chat/completions [ABORTED during prefix prefill]");
                     close_socket(client);
                     continue;
                 }
 
-                // Prefill remaining tokens
+                // Prefill remaining tokens (with mid-prefill keepalive & cooperative abort!)
                 const auto t_prefill_start = std::chrono::steady_clock::now();
                 const std::size_t rem_tokens = prompt_tokens.size() - cached_prefix;
                 const float* logits = has_vision
@@ -534,8 +585,16 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                           custom_embds.data() + cached_prefix * model_.config().hidden_size,
                           custom_mask.data() + cached_prefix,
                           rem_tokens, state_,
-                          mrope_pos.data() + cached_prefix * 3)
-                    : model_.forward(prompt_tokens.data() + cached_prefix, rem_tokens, state_);
+                          mrope_pos.data() + cached_prefix * 3,
+                          keepalive_and_check)
+                    : model_.forward(
+                          prompt_tokens.data() + cached_prefix, rem_tokens, state_, keepalive_and_check);
+                if (logits == nullptr || aborted) {
+                    ++metrics_.aborted_requests;
+                    log_msg(LogLevel::Info, "server", "POST /v1/chat/completions [ABORTED during prefill]");
+                    close_socket(client);
+                    continue;
+                }
                 if (has_vision) {
                     state_.set_mrope_pos_delta(mrope_delta);
                 }
@@ -553,13 +612,12 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 std::vector<ParsedToolCall> all_tool_calls;
                 std::string raw_generated;
                 int streamed_tool_idx = 0;
-                bool aborted = false;
                 bool hit_stop = false;
 
                 if (stream) {
                     const std::string role_chunk = build_sse_chunk(
                         comp_id, created, cfg_.model_id, "{\"role\":\"assistant\",\"content\":\"\"}", "null");
-                    if (!send_all(client, role_chunk)) {
+                    if (!send_sse_bytes(role_chunk)) {
                         aborted = true;
                     }
                 }
@@ -570,7 +628,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             full_content.append(ev.text);
                             if (stream) {
                                 const std::string delta = "{\"content\":" + json::escape_string(ev.text) + "}";
-                                if (!send_all(client, build_sse_chunk(comp_id, created, cfg_.model_id, delta, "null"))) {
+                                if (!send_sse_bytes(build_sse_chunk(comp_id, created, cfg_.model_id, delta, "null"))) {
                                     return false;
                                 }
                             }
@@ -579,7 +637,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             if (stream) {
                                 const std::string delta =
                                     "{\"reasoning_content\":" + json::escape_string(ev.text) + "}";
-                                if (!send_all(client, build_sse_chunk(comp_id, created, cfg_.model_id, delta, "null"))) {
+                                if (!send_sse_bytes(build_sse_chunk(comp_id, created, cfg_.model_id, delta, "null"))) {
                                     return false;
                                 }
                             }
@@ -593,7 +651,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                                   << "\"name\":" << json::escape_string(ev.tool_call.name)
                                   << ",\"arguments\":" << json::escape_string(ev.tool_call.arguments_json)
                                   << "}}]}";
-                                if (!send_all(client, build_sse_chunk(comp_id, created, cfg_.model_id, d.str(), "null"))) {
+                                if (!send_sse_bytes(build_sse_chunk(comp_id, created, cfg_.model_id, d.str(), "null"))) {
                                     return false;
                                 }
                             }
@@ -639,8 +697,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
 
                 while (keep_going && static_cast<int>(n_gen) < max_tokens &&
                        !aborted && !stop_flag.load(std::memory_order_relaxed)) {
-                    if (is_client_disconnected(client)) {
-                        aborted = true;
+                    if (!keepalive_and_check()) {
                         break;
                     }
                     if (state_.seq_len() >= cfg_.max_seq_len) break;

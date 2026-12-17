@@ -1404,7 +1404,8 @@ void Qwen35Model::forward_chunk(
 const float* Qwen35Model::forward(
     const std::int32_t* token_ids,
     std::size_t n_tokens,
-    HybridSequenceState& state) {
+    HybridSequenceState& state,
+    const std::function<bool()>& on_chunk_done) {
     if (n_tokens == 0) {
         throw std::invalid_argument("Qwen35Model::forward requires n_tokens > 0.");
     }
@@ -1415,6 +1416,9 @@ const float* Qwen35Model::forward(
         const bool is_last = (offset + chunk == n_tokens);
         forward_chunk(token_ids + offset, chunk, state, is_last, false, nullptr);
         offset += chunk;
+        if (on_chunk_done && !on_chunk_done()) {
+            return nullptr;
+        }
     }
 
     return logits_buf_.as<float>();
@@ -1426,7 +1430,8 @@ const float* Qwen35Model::forward_multimodal(
     const std::uint8_t* is_custom_mask,
     std::size_t n_tokens,
     HybridSequenceState& state,
-    const std::int32_t* mrope_pos_override) {
+    const std::int32_t* mrope_pos_override,
+    const std::function<bool()>& on_chunk_done) {
     if (n_tokens == 0) {
         throw std::invalid_argument("Qwen35Model::forward_multimodal requires n_tokens > 0.");
     }
@@ -1441,6 +1446,9 @@ const float* Qwen35Model::forward_multimodal(
             is_custom_mask ? (is_custom_mask + offset) : nullptr,
             mrope_pos_override ? (mrope_pos_override + offset * 3) : nullptr);
         offset += chunk;
+        if (on_chunk_done && !on_chunk_done()) {
+            return nullptr;
+        }
     }
     return logits_buf_.as<float>();
 }

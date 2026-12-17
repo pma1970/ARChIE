@@ -29,13 +29,21 @@ void print_usage() {
         << "  --host <ip>        Bind address (default: 127.0.0.1)\n"
         << "  --port <port>      Listen port (default: 8080)\n"
         << "  --model-id <id>    Exposed OpenAI model ID (default: qwen3.5-9b)\n"
-        << "  --max-seq <N>      Max KV context length (default: 16384)\n"
-        << "  --chunk <N>        Prefill chunk size (default: 128)\n"
-        << "  --no-think         Disable <think> reasoning by default\n"
-        << "  --no-prefix-cache  Disable GPU prefix state cache\n"
-        << "  --no-speculative   Disable N-Gram prompt-lookup speculative decoding\n"
-        << "  --ple-gguf <file>  Optional Qwen4 PLE sidecar GGUF (zero-VRAM mmap)\n"
-        << "  --mmproj <file>    Optional Vision projector GGUF (mmproj-F16.gguf)\n";
+        << "  --max-seq <N>           Max KV context length (default: 16384)\n"
+        << "  --max-tokens <N>        Default max output tokens when omitted (default: 16384)\n"
+        << "  --chunk <N>             Prefill chunk size (default: 128)\n"
+        << "  --temp <float>          Default temperature (default: 0.6)\n"
+        << "  --top-p <float>         Default top-p nucleus sampling (default: 0.95)\n"
+        << "  --top-k <N>             Default top-k sampling (default: 20)\n"
+        << "  --min-p <float>         Default min-p sampling (default: 0.0 = off)\n"
+        << "  --repeat-penalty <f>    Default repetition penalty (default: 1.0)\n"
+        << "  --presence-penalty <f>  Default presence penalty (default: 0.0)\n"
+        << "  --system <text>         Optional fallback system prompt if omitted by client\n"
+        << "  --no-think              Disable <think> reasoning by default\n"
+        << "  --no-prefix-cache       Disable GPU prefix state cache\n"
+        << "  --no-speculative        Disable N-Gram prompt-lookup speculative decoding\n"
+        << "  --ple-gguf <file>       Optional Qwen4 PLE sidecar GGUF (zero-VRAM mmap)\n"
+        << "  --mmproj <file>         Optional Vision projector GGUF (mmproj-F16.gguf)\n";
 }
 
 }  // namespace
@@ -77,8 +85,24 @@ int main(int argc, char** argv) {
             cfg.model_id = next_val();
         } else if (arg == "--max-seq") {
             cfg.max_seq_len = static_cast<std::size_t>(std::atoll(next_val().c_str()));
+        } else if (arg == "--max-tokens") {
+            cfg.default_max_tokens = std::atoi(next_val().c_str());
         } else if (arg == "--chunk") {
             prefill_chunk = static_cast<std::size_t>(std::atoll(next_val().c_str()));
+        } else if (arg == "--temp" || arg == "--temperature") {
+            cfg.default_temperature = std::strtof(next_val().c_str(), nullptr);
+        } else if (arg == "--top-p") {
+            cfg.default_top_p = std::strtof(next_val().c_str(), nullptr);
+        } else if (arg == "--top-k") {
+            cfg.default_top_k = std::atoi(next_val().c_str());
+        } else if (arg == "--min-p") {
+            cfg.default_min_p = std::strtof(next_val().c_str(), nullptr);
+        } else if (arg == "--repeat-penalty" || arg == "--repetition-penalty") {
+            cfg.default_repetition_penalty = std::strtof(next_val().c_str(), nullptr);
+        } else if (arg == "--presence-penalty") {
+            cfg.default_presence_penalty = std::strtof(next_val().c_str(), nullptr);
+        } else if (arg == "--system") {
+            cfg.default_system_prompt = next_val();
         } else if (arg == "--no-think") {
             cfg.default_enable_thinking = false;
         } else if (arg == "--no-prefix-cache") {

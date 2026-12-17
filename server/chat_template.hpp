@@ -19,6 +19,7 @@ struct RenderedChatPrompt {
 RenderedChatPrompt render_qwen35_chat_prompt(
     const json::Value& request_obj,
     bool default_enable_thinking = true,
-    bool is_qwen4 = false);
+    bool is_qwen4 = false,
+    const std::string& default_system_prompt = "");
 
 }  // namespace iearc::server

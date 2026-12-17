@@ -80,6 +80,33 @@ int main() {
         iearc::Sampler s_stoch(p_stoch);
         const auto pick = s_stoch.sample(logits.data(), logits.size());
         REQUIRE(pick == 1 || pick == 2, "Top-K=2 sampled out-of-range token");
+
+        // Presence penalty applied ONCE per unique token: 5.0 - 2.0 = 3.0 > 2.5 (still picks 2!)
+        iearc::SamplingParams pp_once{};
+        pp_once.temperature = 0.0f;
+        pp_once.presence_penalty = 2.0f;
+        iearc::Sampler s_pp_once(pp_once);
+        std::vector<std::int32_t> hist = {2, 2, 2};
+        REQUIRE(s_pp_once.sample(logits.data(), logits.size(), &hist) == 2, "Presence penalty applied multiple times");
+
+        // Presence penalty 3.0 shifts 5.0 -> 2.0 < 2.5 (picks 1)
+        iearc::SamplingParams pp{};
+        pp.temperature = 0.0f;
+        pp.presence_penalty = 3.0f;
+        iearc::Sampler s_pp(pp);
+        REQUIRE(s_pp.sample(logits.data(), logits.size(), &hist) == 1, "Presence penalty failed");
+
+        // Min-P should prune low-probability tail tokens (exp(-2.5)=0.082 < 0.25)
+        iearc::SamplingParams mp{};
+        mp.temperature = 1.0f;
+        mp.top_k = 0;
+        mp.top_p = 1.0f;
+        mp.min_p = 0.25f;
+        mp.seed = 99;
+        iearc::Sampler s_mp(mp);
+        for (int i = 0; i < 16; ++i) {
+            REQUIRE(s_mp.sample(logits.data(), logits.size()) == 2, "Min-P failed to prune tail");
+        }
     }
     std::cout << "[PASS] test_sampler\n";
     return 0;

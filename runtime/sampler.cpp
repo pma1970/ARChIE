@@ -18,8 +18,11 @@ std::int32_t Sampler::sample(
     const std::vector<std::int32_t>* recent_tokens) {
     if (vocab_size == 0) return 0;
 
-    // Fast greedy path (no penalty or with penalty applied on copy only if needed)
-    if (params_.temperature <= 0.0f && params_.repetition_penalty == 1.0f) {
+    // Fast greedy path (no penalties active)
+    const bool has_penalties =
+        (params_.repetition_penalty != 1.0f || params_.presence_penalty != 0.0f) &&
+        (recent_tokens != nullptr && !recent_tokens->empty());
+    if (params_.temperature <= 0.0f && !has_penalties) {
         std::size_t best_id = 0;
         float best_val = -std::numeric_limits<float>::infinity();
         for (std::size_t i = 0; i < vocab_size; ++i) {
@@ -33,12 +36,23 @@ std::int32_t Sampler::sample(
 
     std::vector<float> work(logits, logits + vocab_size);
 
-    if (params_.repetition_penalty != 1.0f && recent_tokens != nullptr) {
+    if (has_penalties) {
+        std::vector<std::uint8_t> seen(vocab_size, 0);
         const float rp = params_.repetition_penalty;
+        const float pp = params_.presence_penalty;
         for (std::int32_t tid : *recent_tokens) {
             if (tid >= 0 && static_cast<std::size_t>(tid) < vocab_size) {
-                float& v = work[static_cast<std::size_t>(tid)];
-                v = (v > 0.0f) ? (v / rp) : (v * rp);
+                const std::size_t idx = static_cast<std::size_t>(tid);
+                if (!seen[idx]) {
+                    seen[idx] = 1;
+                    float& v = work[idx];
+                    if (rp != 1.0f) {
+                        v = (v > 0.0f) ? (v / rp) : (v * rp);
+                    }
+                    if (pp != 0.0f) {
+                        v -= pp;
+                    }
+                }
             }
         }
     }
@@ -74,6 +88,19 @@ std::int32_t Sampler::sample(
     for (auto& c : cands) {
         c.first = std::exp(c.first - max_l);
         sum_p += c.first;
+    }
+
+    // Min-P pruning: keep tokens with prob >= min_p * max_prob (cands[0].first == 1.0)
+    if (params_.min_p > 0.0f && params_.min_p < 1.0f) {
+        float new_sum = 0.0f;
+        std::size_t keep = 1;
+        for (std::size_t i = 0; i < cands.size(); ++i) {
+            if (i > 0 && cands[i].first < params_.min_p) break;
+            new_sum += cands[i].first;
+            keep = i + 1;
+        }
+        cands.resize(keep);
+        sum_p = new_sum;
     }
 
     // Top-P (nucleus) pruning

@@ -20,6 +20,14 @@ struct ServerConfig {
     std::uint16_t port = 8080;
     std::string model_id = "qwen3.5-9b";
     std::size_t max_seq_len = 16384;
+    int default_max_tokens = 16384;
+    float default_temperature = 0.6f;
+    float default_top_p = 0.95f;
+    int default_top_k = 20;
+    float default_min_p = 0.0f;
+    float default_repetition_penalty = 1.0f;
+    float default_presence_penalty = 0.0f;
+    std::string default_system_prompt;
     bool default_enable_thinking = true;
     bool enable_prefix_cache = true;
     bool enable_speculative = true;

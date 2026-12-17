@@ -137,8 +137,9 @@ build\windows-sycl-release-aot\iearc_server.exe ^
   --ple-gguf percorso\a\Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf ^
   --mmproj percorso\a\mmproj-F16.gguf ^
   --model-id qwen4-35b-a3b ^
-  --host 127.0.0.1 --port 8080 --max-seq 16384 --chunk 128
+  --host 127.0.0.1 --port 8080 --max-seq 32768 --max-tokens 16384 --chunk 128
 ```
+*(Flag opzionali di default se omessi dal client: `--temp`, `--top-p`, `--top-k`, `--min-p`, `--repeat-penalty`, `--presence-penalty`, `--system`, `--no-think`.)*
 
 ### Test rapido CLI e Vision Multimodale
 ```bat
@@ -170,7 +171,8 @@ build\windows-sycl-release-aot\iearc_cli.exe ^
       "models": {
         "qwen4-35b-a3b": {
           "name": "Qwen4-35B-A3B (Intel Arc SYCL)",
-          "limit": { "context": 16384, "output": 4096 }
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 32768, "output": 16384 }
         }
       }
     }
@@ -192,8 +194,8 @@ build\windows-sycl-release-aot\iearc_cli.exe ^
           "name": "Qwen4-35B-A3B (InferenceEngineARC SYCL)",
           "reasoning": true,
           "input": ["text", "image"],
-          "contextWindow": 16384,
-          "maxTokens": 4096
+          "contextWindow": 32768,
+          "maxTokens": 16384
         }
       ]
     }

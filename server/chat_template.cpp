@@ -100,7 +100,8 @@ void append_tool_call_xml(std::string& out, const json::Value& tc_val) {
 RenderedChatPrompt render_qwen35_chat_prompt(
     const json::Value& request_obj,
     bool default_enable_thinking,
-    bool is_qwen4) {
+    bool is_qwen4,
+    const std::string& default_system_prompt) {
     const auto* msgs_v = request_obj.find("messages");
     if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
         throw std::invalid_argument("Request JSON missing non-empty 'messages' array.");
@@ -120,7 +121,7 @@ RenderedChatPrompt render_qwen35_chat_prompt(
     const auto* tools_v = request_obj.find("tools");
     const bool has_tools = (tools_v && tools_v->is_array() && !tools_v->as_array().empty());
 
-    // Collect leading system/developer message if present
+    // Collect leading system/developer message if present (else optional server fallback)
     std::string first_sys;
     std::size_t start_idx = 0;
     if (!msgs.empty() && msgs[0].is_object()) {
@@ -130,6 +131,9 @@ RenderedChatPrompt render_qwen35_chat_prompt(
             first_sys = trim_copy(extract_content_text(msgs[0].find("content")));
             start_idx = 1;
         }
+    }
+    if (first_sys.empty() && !default_system_prompt.empty()) {
+        first_sys = trim_copy(default_system_prompt);
     }
 
     RenderedChatPrompt res;

@@ -379,24 +379,31 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const json::Value jreq = json::parse(req.body);
 
                 const bool stream = jreq.find("stream") ? jreq.find("stream")->as_bool(false) : false;
-                int max_tokens = 2048;
+                int max_tokens = cfg_.default_max_tokens;
                 if (const auto* mt = jreq.find("max_tokens"); mt && mt->is_number())
                     max_tokens = static_cast<int>(mt->as_int());
                 if (const auto* mct = jreq.find("max_completion_tokens"); mct && mct->is_number())
                     max_tokens = static_cast<int>(mct->as_int());
 
                 SamplingParams sp{};
-                sp.temperature = 0.6f;
-                sp.top_p = 0.95f;
-                sp.top_k = 20;
+                sp.temperature = cfg_.default_temperature;
+                sp.top_p = cfg_.default_top_p;
+                sp.top_k = cfg_.default_top_k;
+                sp.min_p = cfg_.default_min_p;
+                sp.repetition_penalty = cfg_.default_repetition_penalty;
+                sp.presence_penalty = cfg_.default_presence_penalty;
                 if (const auto* v = jreq.find("temperature"); v && v->is_number())
                     sp.temperature = static_cast<float>(v->as_double());
                 if (const auto* v = jreq.find("top_p"); v && v->is_number())
                     sp.top_p = static_cast<float>(v->as_double());
                 if (const auto* v = jreq.find("top_k"); v && v->is_number())
                     sp.top_k = static_cast<int>(v->as_int());
+                if (const auto* v = jreq.find("min_p"); v && v->is_number())
+                    sp.min_p = static_cast<float>(v->as_double());
                 if (const auto* v = jreq.find("repetition_penalty"); v && v->is_number())
                     sp.repetition_penalty = static_cast<float>(v->as_double());
+                if (const auto* v = jreq.find("presence_penalty"); v && v->is_number())
+                    sp.presence_penalty = static_cast<float>(v->as_double());
                 if (const auto* v = jreq.find("seed"); v && v->is_number())
                     sp.seed = static_cast<std::uint64_t>(v->as_int());
                 else
@@ -412,8 +419,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     }
                 }
 
-                const RenderedChatPrompt rendered =
-                    render_qwen35_chat_prompt(jreq, cfg_.default_enable_thinking, model_.config().is_qwen4());
+                const RenderedChatPrompt rendered = render_qwen35_chat_prompt(
+                    jreq, cfg_.default_enable_thinking, model_.config().is_qwen4(), cfg_.default_system_prompt);
                 std::vector<std::int32_t> prompt_tokens =
                     tokenizer_.encode(rendered.full_prompt, /*parse_special=*/true);
 
@@ -726,9 +733,11 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 metrics_.last_eff_bw_gbs = eff_bw;
                 if (aborted) ++metrics_.aborted_requests;
 
+                const bool hit_len_limit =
+                    !hit_stop && (static_cast<int>(n_gen) >= max_tokens || state_.seq_len() >= cfg_.max_seq_len);
                 const std::string finish_reason = !all_tool_calls.empty()
                     ? "tool_calls"
-                    : ((!hit_stop && static_cast<int>(n_gen) >= max_tokens) ? "length" : "stop");
+                    : (hit_len_limit ? "length" : "stop");
 
                 std::ostringstream usage_ss;
                 usage_ss << "{\"prompt_tokens\":" << prompt_tokens.size()

@@ -618,7 +618,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 send_json_response(client, 200, "OK", body.str());
             } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
                 ++metrics_.total_requests;
-                telemetry_.total_requests.store(metrics_.total_requests, std::memory_order_relaxed);
+                telemetry_.total_requests.fetch_add(1, std::memory_order_relaxed);
                 const auto t_req_start = std::chrono::steady_clock::now();
                 const json::Value jreq = json::parse(req.body);
 
@@ -843,7 +843,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     cached_prefix = prefix_cache_->try_restore(ctx_.queue(), prompt_tokens, *state_);
                     if (cached_prefix > 0) {
                         ++metrics_.prefix_cache_hits;
-                        telemetry_.prefix_cache_hits.store(metrics_.prefix_cache_hits, std::memory_order_relaxed);
+                        telemetry_.prefix_cache_hits.fetch_add(1, std::memory_order_relaxed);
                         telemetry_.prefix_tokens_saved.fetch_add(cached_prefix, std::memory_order_relaxed);
                     } else if (!rendered.system_prefix.empty()) {
                         // Prefill system+tools prefix first and snapshot it for future turns!
@@ -876,7 +876,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
 
                 if (aborted) {
                     ++metrics_.aborted_requests;
-                    telemetry_.aborted_requests.store(metrics_.aborted_requests, std::memory_order_relaxed);
+                    telemetry_.aborted_requests.fetch_add(1, std::memory_order_relaxed);
                     const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_req_start).count();
                     telemetry_.update_active_request("Aborted", 0, 0.0, 0.0, 0.0, dur_s);
                     telemetry_.state.store(static_cast<int>(ModelRunState::Idle), std::memory_order_relaxed);
@@ -900,7 +900,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                           prompt_tokens.data() + cached_prefix, rem_tokens, *state_, keepalive_and_check);
                 if (logits == nullptr || aborted) {
                     ++metrics_.aborted_requests;
-                    telemetry_.aborted_requests.store(metrics_.aborted_requests, std::memory_order_relaxed);
+                    telemetry_.aborted_requests.fetch_add(1, std::memory_order_relaxed);
                     const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_req_start).count();
                     telemetry_.update_active_request("Aborted", 0, 0.0, 0.0, 0.0, dur_s);
                     telemetry_.state.store(static_cast<int>(ModelRunState::Idle), std::memory_order_relaxed);
@@ -1166,14 +1166,16 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 metrics_.last_prefill_tps = prefill_tps;
                 metrics_.last_decode_tps = decode_tps;
                 metrics_.last_eff_bw_gbs = eff_bw;
-                if (aborted) ++metrics_.aborted_requests;
+                if (aborted) {
+                    ++metrics_.aborted_requests;
+                    telemetry_.aborted_requests.fetch_add(1, std::memory_order_relaxed);
+                }
 
                 const double total_dur_s = std::chrono::duration<double>(t_decode_end - t_req_start).count();
                 telemetry_.last_ttft_ms.store(ttft_ms, std::memory_order_relaxed);
                 telemetry_.last_prefill_tps.store(prefill_tps, std::memory_order_relaxed);
                 telemetry_.last_decode_tps.store(decode_tps, std::memory_order_relaxed);
                 telemetry_.last_eff_bw_gbs.store(eff_bw, std::memory_order_relaxed);
-                telemetry_.aborted_requests.store(metrics_.aborted_requests, std::memory_order_relaxed);
                 telemetry_.current_seq_len.store(state_->seq_len(), std::memory_order_relaxed);
                 if (spec_stats.drafted_tokens > 0) {
                     telemetry_.spec_drafted_total.fetch_add(spec_stats.drafted_tokens, std::memory_order_relaxed);

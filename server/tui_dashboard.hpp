@@ -109,6 +109,7 @@ struct LiveTelemetry {
         double duration_s);
     void push_log(LogLevel level, std::string_view component, std::string_view msg);
     void clear_logs();
+    void clear_all();
 };
 
 // Enables UTF-8 and 24-bit ANSI TrueColor VT processing on Windows consoles.

@@ -265,6 +265,29 @@ void LiveTelemetry::clear_logs() {
     logs.clear();
 }
 
+void LiveTelemetry::clear_all() {
+    {
+        std::lock_guard<std::mutex> lock(history_mu);
+        logs.clear();
+        recent_requests.clear();
+    }
+    total_requests.store(0, std::memory_order_relaxed);
+    aborted_requests.store(0, std::memory_order_relaxed);
+    prefix_cache_hits.store(0, std::memory_order_relaxed);
+    prefix_tokens_saved.store(0, std::memory_order_relaxed);
+    spec_accepted_total.store(0, std::memory_order_relaxed);
+    spec_drafted_total.store(0, std::memory_order_relaxed);
+    last_ttft_ms.store(0.0, std::memory_order_relaxed);
+    last_prefill_tps.store(0.0, std::memory_order_relaxed);
+    last_decode_tps.store(0.0, std::memory_order_relaxed);
+    last_eff_bw_gbs.store(0.0, std::memory_order_relaxed);
+    if (static_cast<ModelRunState>(state.load(std::memory_order_relaxed)) == ModelRunState::Idle) {
+        active_gen_tokens.store(0, std::memory_order_relaxed);
+        live_decode_tps.store(0.0, std::memory_order_relaxed);
+        live_bw_gbs.store(0.0, std::memory_order_relaxed);
+    }
+}
+
 void enable_ansi_console() {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -405,7 +428,15 @@ void TuiDashboard::handle_keys() {
         else if (ch == '4') active_view_ = 4;
         else if (ch == ' ') frozen_ = !frozen_;
         else if (ch == 't' || ch == 'T') arc_theme_ = !arc_theme_;
-        else if (ch == 'c' || ch == 'C') telemetry_.clear_logs();
+        else if (ch == 'c' || ch == 'C') {
+            telemetry_.clear_all();
+            hist_tps_.clear();
+            hist_bw_.clear();
+            hist_ttft_.clear();
+            hist_cpu_.clear();
+            hist_spec_.clear();
+            hist_cache_.clear();
+        }
         else if (ch == 'q' || ch == 'Q' || ch == 3) {
             stop_flag_.store(true, std::memory_order_relaxed);
         }
@@ -843,7 +874,7 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
     emit_line(
         std::string(pal.fg_main) + "1-4" + pal.fg_dim + " views   " +
         pal.fg_main + "Space" + pal.fg_dim + " freeze   " +
-        pal.fg_main + "c" + pal.fg_dim + " clear logs   " +
+        pal.fg_main + "c" + pal.fg_dim + " clear   " +
         pal.fg_main + "t" + pal.fg_dim + " theme (" + (arc_theme_ ? "Arc Cyan" : "Strata Lime") + ")   " +
         pal.fg_main + "q" + pal.fg_dim + " quit" + pal.reset);
     out << "\x1b[J";  // Clear any leftover rows below footer

@@ -263,6 +263,34 @@ LocalOpenAIServer::LocalOpenAIServer(
         spec_ckpt_ = std::make_unique<SpecCheckpointBuffer>(
             ctx, model.config().to_state_config(cfg.max_seq_len), 4, &tracker);
     }
+
+    // Populate static telemetry metadata for Live TUI & /health
+    telemetry_.host = cfg_.host;
+    telemetry_.port = cfg_.port;
+    telemetry_.model_id = cfg_.model_id;
+    telemetry_.model_name = model_.config().model_name;
+    telemetry_.architecture = model_.config().architecture;
+    telemetry_.device_name = ctx_.info().name;
+    telemetry_.driver_version = ctx_.info().driver_version;
+    telemetry_.compute_units = ctx_.info().max_compute_units;
+    telemetry_.global_mem_bytes = ctx_.info().global_mem_size;
+    telemetry_.n_layers = model_.config().n_layers;
+    telemetry_.hidden_size = model_.config().hidden_size;
+    telemetry_.expert_count = model_.config().expert_count;
+    telemetry_.expert_used_count = model_.config().expert_used_count;
+    telemetry_.mmap_moe_layers = model_.mmap_moe_layers();
+    telemetry_.max_seq_len = cfg_.max_seq_len;
+    telemetry_.default_max_tokens = cfg_.default_max_tokens;
+    telemetry_.total_weight_bytes = model_.weight_bytes();
+    telemetry_.device_weight_bytes = model_.device_weight_bytes();
+    telemetry_.mmap_weight_bytes = model_.mmap_weight_bytes();
+    telemetry_.active_weight_bytes = model_.active_weight_bytes();
+    telemetry_.prefix_cache_enabled = cfg_.enable_prefix_cache;
+    telemetry_.speculative_enabled = cfg_.enable_speculative;
+    telemetry_.vision_enabled = (vision_encoder_ != nullptr && vision_encoder_->is_loaded());
+    telemetry_.ple_enabled = model_.config().has_ple;
+    telemetry_.thinking_enabled = cfg_.default_enable_thinking;
+
     warmup_gpu();
 }
 
@@ -321,6 +349,12 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
             << " (model_id='" << cfg_.model_id << "', max_seq=" << cfg_.max_seq_len
             << ", prefix_cache=" << (cfg_.enable_prefix_cache ? "ON" : "OFF") << ")";
         log_msg(LogLevel::Info, "server", oss.str());
+    }
+
+    std::unique_ptr<TuiDashboard> tui;
+    if (cfg_.enable_tui) {
+        tui = std::make_unique<TuiDashboard>(telemetry_, tracker_, stop_flag);
+        tui->start();
     }
 
     while (!stop_flag.load(std::memory_order_relaxed)) {
@@ -386,6 +420,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 send_json_response(client, 200, "OK", body.str());
             } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
                 ++metrics_.total_requests;
+                telemetry_.total_requests.store(metrics_.total_requests, std::memory_order_relaxed);
+                const auto t_req_start = std::chrono::steady_clock::now();
                 const json::Value jreq = json::parse(req.body);
 
                 const bool stream = jreq.find("stream") ? jreq.find("stream")->as_bool(false) : false;
@@ -538,12 +574,19 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 };
 
                 // Prefix State Cache lookup / save (skip full-prompt restore if images exist, system prefix still hits!)
+                telemetry_.state.store(static_cast<int>(ModelRunState::Reading), std::memory_order_relaxed);
+                telemetry_.active_prompt_tokens.store(prompt_tokens.size(), std::memory_order_relaxed);
+                telemetry_.active_gen_tokens.store(0, std::memory_order_relaxed);
+                telemetry_.active_max_tokens.store(static_cast<std::size_t>(std::max(1, max_tokens)), std::memory_order_relaxed);
+
                 state_.clear(ctx_.queue());
                 std::size_t cached_prefix = 0;
                 if (cfg_.enable_prefix_cache) {
                     cached_prefix = prefix_cache_.try_restore(ctx_.queue(), prompt_tokens, state_);
                     if (cached_prefix > 0) {
                         ++metrics_.prefix_cache_hits;
+                        telemetry_.prefix_cache_hits.store(metrics_.prefix_cache_hits, std::memory_order_relaxed);
+                        telemetry_.prefix_tokens_saved.fetch_add(cached_prefix, std::memory_order_relaxed);
                     } else if (!rendered.system_prefix.empty()) {
                         // Prefill system+tools prefix first and snapshot it for future turns!
                         std::vector<std::int32_t> sys_toks =
@@ -570,8 +613,15 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     }
                 }
 
+                telemetry_.active_reused_tokens.store(cached_prefix, std::memory_order_relaxed);
+                telemetry_.push_request_start(prompt_tokens.size(), cached_prefix);
+
                 if (aborted) {
                     ++metrics_.aborted_requests;
+                    telemetry_.aborted_requests.store(metrics_.aborted_requests, std::memory_order_relaxed);
+                    const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_req_start).count();
+                    telemetry_.update_active_request("Aborted", 0, 0.0, 0.0, 0.0, dur_s);
+                    telemetry_.state.store(static_cast<int>(ModelRunState::Idle), std::memory_order_relaxed);
                     log_msg(LogLevel::Info, "server", "POST /v1/chat/completions [ABORTED during prefix prefill]");
                     close_socket(client);
                     continue;
@@ -592,6 +642,10 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                           prompt_tokens.data() + cached_prefix, rem_tokens, state_, keepalive_and_check);
                 if (logits == nullptr || aborted) {
                     ++metrics_.aborted_requests;
+                    telemetry_.aborted_requests.store(metrics_.aborted_requests, std::memory_order_relaxed);
+                    const double dur_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_req_start).count();
+                    telemetry_.update_active_request("Aborted", 0, 0.0, 0.0, 0.0, dur_s);
+                    telemetry_.state.store(static_cast<int>(ModelRunState::Idle), std::memory_order_relaxed);
                     log_msg(LogLevel::Info, "server", "POST /v1/chat/completions [ABORTED during prefill]");
                     close_socket(client);
                     continue;
@@ -604,6 +658,11 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const auto t_prefill_end = std::chrono::steady_clock::now();
                 const double ttft_ms =
                     std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+                const double prefill_tps_now = (ttft_ms > 0.0) ? (static_cast<double>(rem_tokens) * 1000.0 / ttft_ms) : 0.0;
+                telemetry_.last_ttft_ms.store(ttft_ms, std::memory_order_relaxed);
+                telemetry_.last_prefill_tps.store(prefill_tps_now, std::memory_order_relaxed);
+                telemetry_.current_seq_len.store(state_.seq_len(), std::memory_order_relaxed);
+                telemetry_.state.store(static_cast<int>(ModelRunState::Generating), std::memory_order_relaxed);
 
                 // Prepare incremental parser + streaming/accumulation buffers
                 QwenStreamParser parser(rendered.starts_in_thinking, model_.config().is_gemma4());
@@ -677,6 +736,25 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     if (tokenizer_.is_eos(tok)) return false;
                     ++n_gen;
                     recent.push_back(tok);
+
+                    // Zero-overhead atomic live telemetry update for Strata TUI
+                    telemetry_.active_gen_tokens.store(n_gen, std::memory_order_relaxed);
+                    telemetry_.current_seq_len.store(state_.seq_len(), std::memory_order_relaxed);
+                    if (n_gen > 1) {
+                        const auto now_t = std::chrono::steady_clock::now();
+                        const double el_ms = std::chrono::duration<double, std::milli>(now_t - t_decode_start).count();
+                        if (el_ms > 5.0) {
+                            const double cur_tps = static_cast<double>(n_gen - 1) * 1000.0 / el_ms;
+                            const double cur_bw = (static_cast<double>(model_.active_weight_bytes()) / 1e9) * cur_tps;
+                            telemetry_.live_decode_tps.store(cur_tps, std::memory_order_relaxed);
+                            telemetry_.live_bw_gbs.store(cur_bw, std::memory_order_relaxed);
+                            if ((n_gen & 3u) == 0u) {
+                                const double dur_s = std::chrono::duration<double>(now_t - t_req_start).count();
+                                telemetry_.update_active_request("Gen...", n_gen, ttft_ms, cur_tps, cur_bw, dur_s);
+                            }
+                        }
+                    }
+
                     const std::string piece = tokenizer_.decode_token(tok, /*skip_special=*/false);
                     raw_generated.append(piece);
 
@@ -791,6 +869,21 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 metrics_.last_eff_bw_gbs = eff_bw;
                 if (aborted) ++metrics_.aborted_requests;
 
+                const double total_dur_s = std::chrono::duration<double>(t_decode_end - t_req_start).count();
+                telemetry_.last_ttft_ms.store(ttft_ms, std::memory_order_relaxed);
+                telemetry_.last_prefill_tps.store(prefill_tps, std::memory_order_relaxed);
+                telemetry_.last_decode_tps.store(decode_tps, std::memory_order_relaxed);
+                telemetry_.last_eff_bw_gbs.store(eff_bw, std::memory_order_relaxed);
+                telemetry_.aborted_requests.store(metrics_.aborted_requests, std::memory_order_relaxed);
+                telemetry_.current_seq_len.store(state_.seq_len(), std::memory_order_relaxed);
+                if (spec_stats.drafted_tokens > 0) {
+                    telemetry_.spec_drafted_total.fetch_add(spec_stats.drafted_tokens, std::memory_order_relaxed);
+                    telemetry_.spec_accepted_total.fetch_add(spec_stats.accepted_tokens, std::memory_order_relaxed);
+                }
+                telemetry_.update_active_request(
+                    aborted ? "Aborted" : "Done", n_gen, ttft_ms, decode_tps, eff_bw, total_dur_s);
+                telemetry_.state.store(static_cast<int>(ModelRunState::Idle), std::memory_order_relaxed);
+
                 const bool hit_len_limit =
                     !hit_stop && (static_cast<int>(n_gen) >= max_tokens || state_.seq_len() >= cfg_.max_seq_len);
                 const std::string finish_reason = !all_tool_calls.empty()
@@ -858,6 +951,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 send_json_response(client, 404, "Not Found", "{\"error\":{\"message\":\"Not Found\"}}");
             }
         } catch (const std::exception& e) {
+            telemetry_.state.store(static_cast<int>(ModelRunState::Error), std::memory_order_relaxed);
             const std::string err = "{\"error\":{\"message\":" + json::escape_string(e.what()) + "}}";
             send_json_response(client, 500, "Internal Server Error", err);
             log_msg(LogLevel::Error, "server", e.what());
@@ -866,6 +960,9 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
         close_socket(client);
     }
 
+    if (tui) {
+        tui->stop();
+    }
     close_socket(listen_sock);
 #ifdef _WIN32
     WSACleanup();

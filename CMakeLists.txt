@@ -87,6 +87,7 @@ endif()
 add_library(iearc_server_lib STATIC
     server/stream_parser.cpp
     server/chat_template.cpp
+    server/tui_dashboard.cpp
     server/http_server.cpp
 )
 target_include_directories(iearc_server_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

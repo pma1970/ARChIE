@@ -129,6 +129,9 @@ public:
     const Qwen35Config& config() const noexcept { return cfg_; }
     std::uint64_t weight_bytes() const noexcept { return weight_bytes_; }
     std::uint64_t active_weight_bytes() const noexcept { return active_weight_bytes_; }
+    std::uint64_t device_weight_bytes() const noexcept { return device_weight_bytes_; }
+    std::uint64_t mmap_weight_bytes() const noexcept { return mmap_weight_bytes_; }
+    std::size_t mmap_moe_layers() const noexcept { return mmap_moe_layers_; }
     std::size_t max_prefill_chunk() const noexcept { return max_prefill_chunk_; }
 
     // Runs a chunked prefill or single-token decode forward pass and returns a host-readable

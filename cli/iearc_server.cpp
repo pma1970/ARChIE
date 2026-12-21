@@ -42,6 +42,8 @@ void print_usage() {
         << "  --no-think              Disable <think> reasoning by default\n"
         << "  --no-prefix-cache       Disable GPU prefix state cache\n"
         << "  --no-speculative        Disable N-Gram prompt-lookup speculative decoding\n"
+        << "  --tui                   Enable Strata-style real-time live console TUI dashboard\n"
+        << "  --no-tui                Disable live console TUI (standard log output)\n"
         << "  --ple-gguf <file>       Optional Qwen4 PLE sidecar GGUF (zero-VRAM mmap)\n"
         << "  --mmproj <file>         Optional Vision projector GGUF (mmproj-F16.gguf)\n";
 }
@@ -70,6 +72,9 @@ int main(int argc, char** argv) {
 
         if (arg == "--help" || arg == "-h") {
             print_usage();
+            return 0;
+        } else if (arg == "--banner") {
+            iearc::server::print_startup_banner(cfg.host, cfg.port, "interactive launcher", true);
             return 0;
         } else if (arg == "--model" || arg == "-m") {
             model_path = next_val();
@@ -109,6 +114,10 @@ int main(int argc, char** argv) {
             cfg.enable_prefix_cache = false;
         } else if (arg == "--no-speculative") {
             cfg.enable_speculative = false;
+        } else if (arg == "--tui") {
+            cfg.enable_tui = true;
+        } else if (arg == "--no-tui") {
+            cfg.enable_tui = false;
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
             print_usage();
@@ -122,6 +131,7 @@ int main(int argc, char** argv) {
     }
 
     try {
+        iearc::server::print_startup_banner(cfg.host, cfg.port, cfg.model_id, cfg.enable_tui);
         iearc::DeviceContext ctx(/*enable_profiling=*/false, /*prefer_level_zero=*/true);
         iearc::MemoryTracker tracker(ctx.info().global_mem_size);
 

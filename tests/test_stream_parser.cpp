@@ -1,6 +1,8 @@
 #include "server/stream_parser.hpp"
+#include "server/tui_dashboard.hpp"
 #include "model/json_min.hpp"
 
+#include <atomic>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -123,6 +125,34 @@ int main() {
         REQUIRE(args0.find("meta")->find("ok")->as_bool() == true, "Gemma4 nested bool mismatch");
         REQUIRE(tools[1].name == "ping" && tools[1].arguments_json == "{}", "Gemma4 empty tool call mismatch");
         std::cout << "[PASS] test_stream_parser_gemma4_dsl\n";
+    }
+
+    // 4. Strata-style Live TUI frame renderer smoke check
+    {
+        iearc::server::LiveTelemetry tel;
+        tel.model_id = "gemma4-26b-a4b";
+        tel.device_name = "Intel(R) Arc(TM) B390 GPU";
+        tel.global_mem_bytes = 16ULL * 1024 * 1024 * 1024;
+        tel.n_layers = 30;
+        tel.max_seq_len = 32768;
+        tel.total_weight_bytes = 13ULL * 1024 * 1024 * 1024;
+        tel.device_weight_bytes = 13ULL * 1024 * 1024 * 1024;
+        tel.state.store(static_cast<int>(iearc::server::ModelRunState::Generating));
+        tel.active_gen_tokens.store(120);
+        tel.active_max_tokens.store(1024);
+        tel.live_decode_tps.store(25.4);
+        tel.live_bw_gbs.store(55.6);
+        tel.push_request_start(512, 256);
+        tel.update_active_request("Gen...", 120, 420.0, 25.4, 55.6, 5.1);
+
+        iearc::MemoryTracker tracker(tel.global_mem_bytes);
+        std::atomic<bool> stop{false};
+        iearc::server::TuiDashboard tui(tel, tracker, stop);
+        const std::string frame = tui.render_frame(112, 30);
+        REQUIRE(frame.find("IEARC") != std::string::npos, "TUI missing IEARC header");
+        REQUIRE(frame.find("25.4 tok/s") != std::string::npos, "TUI missing live speed");
+        REQUIRE(frame.find("Recent requests") != std::string::npos, "TUI missing requests table");
+        std::cout << "[PASS] test_tui_dashboard_render\n";
     }
 
     std::cout << "ALL PHASE-5 STREAM PARSER TESTS PASSED.\n";

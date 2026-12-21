@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -36,12 +37,41 @@ inline const char* log_level_tag(LogLevel level) {
     return "INFO ";
 }
 
+using LogSinkFn = void (*)(LogLevel, std::string_view, std::string_view, void*);
+
+struct LogSinkState {
+    std::mutex mu;
+    LogSinkFn fn = nullptr;
+    void* user_data = nullptr;
+    bool mute_console = false;
+};
+
+inline LogSinkState& global_log_sink() {
+    static LogSinkState state;
+    return state;
+}
+
+inline void set_log_sink(LogSinkFn fn, void* user_data = nullptr, bool mute_console = false) {
+    auto& s = global_log_sink();
+    std::lock_guard<std::mutex> lock(s.mu);
+    s.fn = fn;
+    s.user_data = user_data;
+    s.mute_console = mute_console;
+}
+
 inline void log_msg(LogLevel level, std::string_view component, std::string_view msg) {
     if (static_cast<int>(level) < static_cast<int>(global_log_level())) {
         return;
     }
-    std::ostream& os = (level == LogLevel::Error || level == LogLevel::Warn) ? std::cerr : std::cout;
-    os << "[" << log_level_tag(level) << "][" << component << "] " << msg << "\n";
+    auto& s = global_log_sink();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.fn != nullptr) {
+        s.fn(level, component, msg, s.user_data);
+    }
+    if (!s.mute_console) {
+        std::ostream& os = (level == LogLevel::Error || level == LogLevel::Warn) ? std::cerr : std::cout;
+        os << "[" << log_level_tag(level) << "][" << component << "] " << msg << "\n";
+    }
 }
 
 inline std::string format_bytes(std::uint64_t bytes) {

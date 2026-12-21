@@ -6,6 +6,7 @@
 #include "model/tokenizer.hpp"
 #include "runtime/kv_state.hpp"
 #include "runtime/speculative.hpp"
+#include "server/tui_dashboard.hpp"
 #include "vision/qwen_vision.hpp"
 
 #include <atomic>
@@ -31,6 +32,7 @@ struct ServerConfig {
     bool default_enable_thinking = true;
     bool enable_prefix_cache = true;
     bool enable_speculative = true;
+    bool enable_tui = false;
 };
 
 struct ServerMetrics {
@@ -70,6 +72,7 @@ private:
     PrefixStateCache prefix_cache_;
     std::unique_ptr<SpecCheckpointBuffer> spec_ckpt_;
     ServerMetrics metrics_{};
+    LiveTelemetry telemetry_{};
 };
 
 }  // namespace iearc::server

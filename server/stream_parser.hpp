@@ -40,6 +40,8 @@ public:
     // Flush any buffered trailing bytes at end-of-generation.
     void finish(std::vector<StreamEvent>& out_events);
 
+    bool is_in_thinking() const noexcept { return state_ == State::Thinking; }
+
     // Parse the inner body of a tool call block (Gemma 4 DSL, Qwen 3.5 XML, or JSON).
     static bool parse_tool_call_body(std::string_view body, ParsedToolCall& out, int call_index);
 

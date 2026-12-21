@@ -581,27 +581,128 @@ void append_qwen3_coder_tool_xml(std::string& p, const json::Value& tool) {
     p.append("\n</parameters>\n</function>");
 }
 
+std::string to_lower_ascii_ct(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+bool parse_effort_level(std::string_view raw, bool& out_enable, int& out_budget, std::string& out_norm) {
+    const std::string low = to_lower_ascii_ct(trim_copy(raw));
+    if (low == "off" || low == "none" || low == "disabled" || low == "false" || low == "0") {
+        out_enable = false;
+        out_budget = 0;
+        out_norm = "off";
+        return true;
+    }
+    if (low == "minimal" || low == "low") {
+        out_enable = true;
+        out_budget = 512;
+        out_norm = "low";
+        return true;
+    }
+    if (low == "medium" || low == "mid" || low == "default" || low == "auto") {
+        out_enable = true;
+        out_budget = 2048;
+        out_norm = "medium";
+        return true;
+    }
+    if (low == "high" || low == "xhigh" || low == "max") {
+        out_enable = true;
+        out_budget = -1;
+        out_norm = "high";
+        return true;
+    }
+    return false;
+}
+
 RenderedChatPrompt render_qwen35_chat_prompt(
     const json::Value& request_obj,
     bool default_enable_thinking,
     bool is_qwen4,
     const std::string& default_system_prompt,
     bool is_gemma4,
-    bool is_qwen3_coder) {
+    bool is_qwen3_coder,
+    const std::string& default_reasoning_effort) {
     const auto* msgs_v = request_obj.find("messages");
     if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
         throw std::invalid_argument("Request JSON missing non-empty 'messages' array.");
     }
     const auto& msgs = msgs_v->as_array();
 
+    // 1. Initialize from server defaults (guaranteed fallback if client omits reasoning_effort)
     bool enable_thinking = default_enable_thinking;
+    int thinking_budget = enable_thinking ? 2048 : 0;
+    std::string resolved_effort = enable_thinking ? "medium" : "off";
+    if (!default_reasoning_effort.empty()) {
+        parse_effort_level(default_reasoning_effort, enable_thinking, thinking_budget, resolved_effort);
+    }
+    if (!default_enable_thinking) {
+        enable_thinking = false;
+        thinking_budget = 0;
+        resolved_effort = "off";
+    }
+
+    // 2. Per-request boolean enable_thinking overrides (Pi qwen-chat-template / vLLM)
+    auto apply_bool_think = [&](bool v) {
+        if (!v) {
+            enable_thinking = false;
+            thinking_budget = 0;
+            resolved_effort = "off";
+        } else if (!enable_thinking) {
+            enable_thinking = true;
+            thinking_budget = 2048;
+            resolved_effort = "medium";
+        }
+    };
     if (const auto* ctk = request_obj.find("chat_template_kwargs"); ctk && ctk->is_object()) {
         if (const auto* et = ctk->find("enable_thinking"); et && et->is_bool()) {
-            enable_thinking = et->as_bool();
+            apply_bool_think(et->as_bool());
         }
     }
     if (const auto* et = request_obj.find("enable_thinking"); et && et->is_bool()) {
-        enable_thinking = et->as_bool();
+        apply_bool_think(et->as_bool());
+    }
+
+    // 3. Per-request OpenAI / OpenCode / Pi `reasoning_effort` (and `reasoning.effort` / `reasoningEffort`)
+    if (const auto* re = request_obj.find("reasoning_effort"); re && re->is_string()) {
+        parse_effort_level(re->as_string(), enable_thinking, thinking_budget, resolved_effort);
+    } else if (const auto* re2 = request_obj.find("reasoningEffort"); re2 && re2->is_string()) {
+        parse_effort_level(re2->as_string(), enable_thinking, thinking_budget, resolved_effort);
+    } else if (const auto* robj = request_obj.find("reasoning"); robj && robj->is_object()) {
+        if (const auto* eff = robj->find("effort"); eff && eff->is_string()) {
+            parse_effort_level(eff->as_string(), enable_thinking, thinking_budget, resolved_effort);
+        }
+        if (const auto* mt = robj->find("max_tokens"); mt && mt->is_number()) {
+            const int b = static_cast<int>(mt->as_int());
+            if (b <= 0) {
+                enable_thinking = false;
+                thinking_budget = 0;
+                resolved_effort = "off";
+            } else {
+                enable_thinking = true;
+                thinking_budget = b;
+            }
+        }
+    }
+    if (const auto* tb = request_obj.find("thinking_budget"); tb && tb->is_number()) {
+        const int b = static_cast<int>(tb->as_int());
+        if (b <= 0) {
+            enable_thinking = false;
+            thinking_budget = 0;
+            resolved_effort = "off";
+        } else {
+            enable_thinking = true;
+            thinking_budget = b;
+        }
+    }
+
+    if (is_qwen3_coder) {
+        enable_thinking = false;
+        thinking_budget = 0;
+        resolved_effort = "off";
     }
 
     const auto* tools_v = request_obj.find("tools");
@@ -623,10 +724,17 @@ RenderedChatPrompt render_qwen35_chat_prompt(
     }
 
     if (is_gemma4) {
-        return render_gemma4_chat_prompt(msgs, tools_v, has_tools, enable_thinking, first_sys, start_idx);
+        RenderedChatPrompt gres = render_gemma4_chat_prompt(msgs, tools_v, has_tools, enable_thinking, first_sys, start_idx);
+        gres.thinking_enabled = enable_thinking;
+        gres.thinking_budget_tokens = thinking_budget;
+        gres.resolved_effort = resolved_effort;
+        return gres;
     }
 
     RenderedChatPrompt res;
+    res.thinking_enabled = enable_thinking;
+    res.thinking_budget_tokens = thinking_budget;
+    res.resolved_effort = resolved_effort;
     std::string& p = res.full_prompt;
 
     if (has_tools) {

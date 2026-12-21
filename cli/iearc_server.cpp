@@ -39,7 +39,8 @@ void print_usage() {
         << "  --repeat-penalty <f>    Default repetition penalty (default: 1.0)\n"
         << "  --presence-penalty <f>  Default presence penalty (default: 0.0)\n"
         << "  --system <text>         Optional fallback system prompt if omitted by client\n"
-        << "  --no-think              Disable <think> reasoning by default\n"
+        << "  --reasoning-effort <L>  Default reasoning effort: off|low|medium|high (default: medium)\n"
+        << "  --no-think              Disable <think> reasoning by default (alias: --reasoning-effort off)\n"
         << "  --no-prefix-cache       Disable GPU prefix state cache\n"
         << "  --no-speculative        Disable N-Gram prompt-lookup speculative decoding\n"
         << "  --tui                   Enable Strata-style real-time live console TUI dashboard\n"
@@ -110,8 +111,16 @@ int main(int argc, char** argv) {
             cfg.default_presence_penalty = std::strtof(next_val().c_str(), nullptr);
         } else if (arg == "--system") {
             cfg.default_system_prompt = next_val();
+        } else if (arg == "--reasoning-effort") {
+            cfg.default_reasoning_effort = next_val();
+            if (cfg.default_reasoning_effort == "off" || cfg.default_reasoning_effort == "none") {
+                cfg.default_enable_thinking = false;
+            } else {
+                cfg.default_enable_thinking = true;
+            }
         } else if (arg == "--no-think") {
             cfg.default_enable_thinking = false;
+            cfg.default_reasoning_effort = "off";
         } else if (arg == "--no-prefix-cache") {
             cfg.enable_prefix_cache = false;
         } else if (arg == "--no-speculative") {

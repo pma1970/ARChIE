@@ -179,11 +179,18 @@ set /p "PORT=  Porta HTTP --port [Invio = 8080]: "
 if defined PORT set "PORT=%PORT: =%"
 if not defined PORT set "PORT=8080"
 
-set "THINK_OPT="
+set "EFFORT=medium"
 set "THINK_IN="
-set /p "THINK_IN=  Reasoning / Thinking attivo? [Invio = SI, N = NO]: "
+set /p "THINK_IN=  Reasoning effort default [off/low/medium/high, Invio = medium]: "
 if defined THINK_IN set "THINK_IN=%THINK_IN: =%"
-if /I "%THINK_IN%"=="N" set "THINK_OPT=--no-think"
+if /I "%THINK_IN%"=="N" set "EFFORT=off"
+if /I "%THINK_IN%"=="no" set "EFFORT=off"
+if /I "%THINK_IN%"=="off" set "EFFORT=off"
+if /I "%THINK_IN%"=="none" set "EFFORT=off"
+if /I "%THINK_IN%"=="low" set "EFFORT=low"
+if /I "%THINK_IN%"=="medium" set "EFFORT=medium"
+if /I "%THINK_IN%"=="high" set "EFFORT=high"
+set "THINK_OPT=--reasoning-effort %EFFORT%"
 
 set "TUI_OPT=--tui"
 set "TUI_IN="
@@ -203,7 +210,7 @@ echo   %C_DIM%Modello   :%C_RST% %C_BOLD%%C_LIME%%SEL_ID%%C_RST%
 echo   %C_DIM%File      :%C_RST% %C_MAIN%%SEL_PATH%%C_RST%
 echo   %C_DIM%Endpoint  :%C_RST% %C_CYAN%http://127.0.0.1:%PORT%/v1%C_RST%
 echo   %C_DIM%Context   :%C_RST% %C_MAIN%%MAX_SEQ% token%C_RST%
-if "%THINK_OPT%"=="" (echo   %C_DIM%Thinking  :%C_RST% %C_LIME%ON%C_RST%) else (echo   %C_DIM%Thinking  :%C_RST% %C_AMB%OFF%C_RST%)
+echo   %C_DIM%Reasoning :%C_RST% %C_LIME%%EFFORT%%C_RST% %C_DIM%^(default se non specificato dal client^)%C_RST%
 if "%TUI_OPT%"=="--tui" (echo   %C_DIM%Live TUI  :%C_RST% %C_LIME%ON ^(1-4 views, Space freeze, t theme, q quit^)%C_RST%) else (echo   %C_DIM%Live TUI  :%C_RST% %C_DIM%OFF ^(classic logs^)%C_RST%)
 if "%SEL_IS_Q4%"=="1" echo   %C_DIM%Extra Q4  :%C_RST% %C_CYAN%%SEL_TAG%%C_RST%
 echo   %C_MUT%------------------------------------------------------------------------------%C_RST%

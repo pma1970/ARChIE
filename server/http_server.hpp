@@ -38,6 +38,7 @@ struct ServerConfig {
     float default_presence_penalty = 0.0f;
     std::string default_system_prompt;
     bool default_enable_thinking = true;
+    std::string default_reasoning_effort = "medium";  // "off", "low" (512), "medium" (2048), "high" (unlimited)
     bool enable_prefix_cache = true;
     bool enable_speculative = true;
     bool enable_tui = false;

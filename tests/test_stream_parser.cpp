@@ -1,3 +1,4 @@
+#include "server/chat_template.hpp"
 #include "server/stream_parser.hpp"
 #include "server/tui_dashboard.hpp"
 #include "model/json_min.hpp"
@@ -173,6 +174,36 @@ int main() {
         REQUIRE(frame.find("25.4 tok/s") != std::string::npos, "TUI missing live speed");
         REQUIRE(frame.find("Recent requests") != std::string::npos, "TUI missing requests table");
         std::cout << "[PASS] test_tui_dashboard_render\n";
+    }
+
+    // 5. Reasoning effort & thinking budget resolution (default fallback + off/low/medium/high)
+    {
+        auto req_def = iearc::json::parse(R"({"messages":[{"role":"user","content":"hi"}]})");
+        auto r_def = iearc::server::render_qwen35_chat_prompt(req_def, true, true, "", false, false, "medium");
+        REQUIRE(r_def.thinking_enabled && r_def.thinking_budget_tokens == 2048 && r_def.resolved_effort == "medium",
+                "Default medium reasoning_effort mismatch");
+
+        auto req_low = iearc::json::parse(R"({"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]})");
+        auto r_low = iearc::server::render_qwen35_chat_prompt(req_low, true, false, "", true, false, "medium");
+        REQUIRE(r_low.thinking_enabled && r_low.thinking_budget_tokens == 512 && r_low.resolved_effort == "low",
+                "Gemma4 low reasoning_effort mismatch");
+        REQUIRE(r_low.full_prompt.find("<|think|>") != std::string::npos, "Expected <|think|> for Gemma4 low");
+
+        auto req_none = iearc::json::parse(R"({"reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]})");
+        auto r_none = iearc::server::render_qwen35_chat_prompt(req_none, true, true, "", false, false, "medium");
+        REQUIRE(!r_none.thinking_enabled && r_none.thinking_budget_tokens == 0 && r_none.resolved_effort == "off",
+                "Qwen4 none reasoning_effort mismatch");
+        REQUIRE(r_none.full_prompt.find("<think></think>") != std::string::npos, "Expected <think></think> for Qwen4 off");
+
+        auto req_high = iearc::json::parse(R"({"reasoning":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]})");
+        auto r_high = iearc::server::render_qwen35_chat_prompt(req_high, true, true, "", false, false, "low");
+        REQUIRE(r_high.thinking_enabled && r_high.thinking_budget_tokens == -1 && r_high.resolved_effort == "high",
+                "Nested reasoning.effort=high mismatch");
+
+        auto r_coder = iearc::server::render_qwen35_chat_prompt(req_high, true, false, "", false, true, "high");
+        REQUIRE(!r_coder.thinking_enabled && r_coder.thinking_budget_tokens == 0 && r_coder.resolved_effort == "off",
+                "Qwen3-Coder must remain pure non-thinking Instruct");
+        std::cout << "[PASS] test_reasoning_effort_budgets\n";
     }
 
     std::cout << "ALL PHASE-5 STREAM PARSER TESTS PASSED.\n";

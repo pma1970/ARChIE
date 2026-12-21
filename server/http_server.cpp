@@ -718,7 +718,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const RenderedChatPrompt rendered = render_qwen35_chat_prompt(
                     jreq, cfg_.default_enable_thinking, model_->config().is_qwen4(),
                     cfg_.default_system_prompt, model_->config().is_gemma4(),
-                    model_->config().is_qwen3_moe());
+                    model_->config().is_qwen3_moe(), cfg_.default_reasoning_effort);
                 std::vector<std::int32_t> prompt_tokens =
                     tokenizer_->encode(rendered.full_prompt, /*parse_special=*/true);
 
@@ -990,6 +990,17 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 std::vector<std::int32_t> draft_toks;
                 std::vector<std::int32_t> verify_batch;
 
+                // Thinking budget enforcement for `reasoning_effort` (low=512, medium=2048, high=unlimited)
+                const int think_budget = rendered.thinking_budget_tokens;
+                int thinking_tokens_used = 0;
+                bool forced_think_close = false;
+                bool need_force_close_think = false;
+                std::vector<std::int32_t> close_think_tokens;
+                if (think_budget > 0) {
+                    const char* close_str = model_->config().is_gemma4() ? "\n<channel|>\n" : "\n</think>\n";
+                    close_think_tokens = tokenizer_->encode(close_str, /*parse_special=*/true);
+                }
+
                 auto emit_single_token = [&](std::int32_t tok) -> bool {
                     if (tokenizer_->is_eos(tok)) return false;
                     ++n_gen;
@@ -1022,6 +1033,12 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                         aborted = true;
                         return false;
                     }
+                    if (!forced_think_close && think_budget > 0 && parser.is_in_thinking()) {
+                        ++thinking_tokens_used;
+                        if (thinking_tokens_used >= think_budget) {
+                            need_force_close_think = true;
+                        }
+                    }
                     if (!stop_seqs.empty() && check_stop_sequences(raw_generated, stop_seqs)) {
                         hit_stop = true;
                         return false;
@@ -1039,7 +1056,31 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     }
                     if (state_->seq_len() >= cfg_.max_seq_len) break;
 
-                    if (use_spec) {
+                    // Cleanly close </think> / <channel|> when thinking budget is reached,
+                    // feeding [next_tok, close_think_tokens...] into KV cache in one step!
+                    if (need_force_close_think && !forced_think_close && !close_think_tokens.empty()) {
+                        forced_think_close = true;
+                        need_force_close_think = false;
+                        if (state_->seq_len() + 1 + close_think_tokens.size() < cfg_.max_seq_len) {
+                            std::vector<std::int32_t> inject;
+                            inject.reserve(1 + close_think_tokens.size());
+                            inject.push_back(next_tok);
+                            for (std::int32_t ct : close_think_tokens) {
+                                inject.push_back(ct);
+                                if (!emit_single_token(ct)) {
+                                    keep_going = false;
+                                    break;
+                                }
+                            }
+                            if (!keep_going) break;
+                            logits = model_->forward(inject.data(), inject.size(), *state_);
+                            next_tok = sampler.sample(logits, vocab_size, &recent);
+                            keep_going = emit_single_token(next_tok);
+                            continue;
+                        }
+                    }
+
+                    if (use_spec && !need_force_close_think) {
                         drafter.draft(recent, draft_toks);
                         const std::size_t max_allowed = std::min<std::size_t>(
                             draft_toks.size(),
@@ -1200,6 +1241,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 std::ostringstream log_ss;
                 log_ss << std::fixed << std::setprecision(2)
                        << "POST /v1/chat/completions stream=" << (stream ? "true" : "false")
+                       << " effort=" << rendered.resolved_effort
+                       << (forced_think_close ? "(capped)" : "")
                        << " prompt=" << prompt_tokens.size() << " (cached=" << cached_prefix << ")"
                        << " gen=" << n_gen << " tools=" << all_tool_calls.size()
                        << " ttft=" << ttft_ms << "ms decode=" << decode_tps << " tok/s ("

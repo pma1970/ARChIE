@@ -287,12 +287,12 @@ void print_startup_banner(
     const std::string& model_id,
     bool tui_enabled) {
     enable_ansi_console();
-    // Pi-inspired compact 3-row truecolor pixel-art mark (Intel Arc Cyan + Blue + Strata Lime + Amber)
+    // Clean geometric Intel Arc emblem (6x5 half-block arch in Cyan -> Intel Blue + Lime core)
+    const char* c_sky   = "\x1b[38;2;72;218;255m";
     const char* c_cyan  = "\x1b[38;2;0;199;253m";
-    const char* c_blue  = "\x1b[38;2;43;127;255m";
+    const char* c_blue  = "\x1b[38;2;32;128;255m";
+    const char* c_deep  = "\x1b[38;2;0;104;181m";
     const char* c_lime  = "\x1b[38;2;140;224;0m";
-    const char* c_amb   = "\x1b[38;2;245;166;35m";
-    const char* c_cor   = "\x1b[38;2;242;119;104m";
     const char* c_main  = "\x1b[1;38;2;238;242;248m";
     const char* c_dim   = "\x1b[38;2;140;148;160m";
     const char* c_mut   = "\x1b[38;2;92;99;112m";
@@ -300,14 +300,14 @@ void print_startup_banner(
 
     std::ostringstream oss;
     oss << "\n"
-        << "  " << c_cor << "\xe2\x96\x88\xe2\x96\x88" << c_amb << "\xe2\x96\x88\xe2\x96\x88" << c_cyan << "\xe2\x96\x84" << c_rst
+        << "   " << c_cyan << "\xe2\x96\x84" << c_sky << "\xe2\x96\x88\xe2\x96\x88" << c_cyan << "\xe2\x96\x84" << c_rst << " "
         << "   " << c_main << "InferenceEngineARC" << c_rst << " " << c_dim << "v1.0" << c_rst
         << "  " << c_cyan << "Intel Arc SYCL / Xe2" << c_rst << "\n"
-        << "  " << c_blue << "\xe2\x96\x88\xe2\x96\x80" << c_lime << "\xe2\x96\x88\xe2\x96\x84" << c_cyan << "\xe2\x96\x88" << c_rst
+        << "  " << c_blue << "\xe2\x96\x88" << c_cyan << "\xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88" << c_blue << "\xe2\x96\x88" << c_rst
         << "   " << c_dim << "model " << c_rst << c_lime << model_id << c_rst
         << c_mut << " \xc2\xb7 " << c_dim << "http://" << host << ":" << port << "/v1"
         << c_mut << " \xc2\xb7 " << c_dim << (tui_enabled ? "live TUI enabled" : "--tui for live monitor") << c_rst << "\n"
-        << "  " << c_blue << "\xe2\x96\x88" << c_cyan << "\xe2\x96\x80" << " " << c_lime << "\xe2\x96\x88\xe2\x96\x88" << c_rst
+        << "  " << c_deep << "\xe2\x96\x80" << " " << c_lime << "\xe2\x96\x80\xe2\x96\x80" << " " << c_deep << "\xe2\x96\x80" << c_rst
         << "   " << c_dim << "ctrl+c quit \xc2\xb7 Qwen 3.5 \xc2\xb7 Qwen 4 (mHC+PLE+QSA) \xc2\xb7 Gemma 4 (SWA+MoE)" << c_rst << "\n"
         << "  " << c_mut << repeat_str("\xe2\x94\x80", 78) << c_rst << "\n";
     std::cout << oss.str() << std::flush;
@@ -506,9 +506,9 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         }
 
         const std::string glyph =
-            "\x1b[38;2;242;119;104m\xe2\x96\x80"
-            "\x1b[38;2;0;199;253m\xe2\x96\x88"
-            "\x1b[38;2;140;224;0m\xe2\x96\x84\x1b[0m";
+            "\x1b[38;2;32;128;255m\xe2\x96\x84"
+            "\x1b[38;2;0;199;253m\xe2\x96\x80"
+            "\x1b[38;2;32;128;255m\xe2\x96\x84\x1b[0m";
         const std::string left =
             glyph + " " + pal.bold + pal.fg_acc + "IEARC" + pal.reset + " " +
             pal.fg_main + view_name + "  " +

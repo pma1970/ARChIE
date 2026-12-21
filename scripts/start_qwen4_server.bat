@@ -9,5 +9,6 @@ set "REPO=%~dp0.."
   --model-id "qwen4-35b-a3b" ^
   --host 127.0.0.1 ^
   --port 8080 ^
-  --max-seq 32768 ^
-  --chunk 128
+  --max-seq 65536 ^
+  --chunk 128 ^
+  --tui %*

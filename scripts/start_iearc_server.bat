@@ -125,37 +125,40 @@ set "SEL_TAG=!M_TAG_%NUM_CHOICE%!"
 
 echo.
 echo   %C_LIME%%C_BOLD%Context Length (--max-seq)%C_RST% %C_DIM%- scegli un preset oppure digita un numero libero%C_RST%
-set "REC1=" & set "REC2=" & set "REC3=" & set "REC4=" & set "REC5="
-if "%DEF_SEQ%"=="4096"  set "REC1= %C_LIME%[Consigliato]%C_RST%"
-if "%DEF_SEQ%"=="8192"  set "REC2= %C_LIME%[Consigliato]%C_RST%"
-if "%DEF_SEQ%"=="16384" set "REC3= %C_LIME%[Consigliato]%C_RST%"
-if "%DEF_SEQ%"=="32768" set "REC4= %C_LIME%[Consigliato]%C_RST%"
-if "%DEF_SEQ%"=="65536" set "REC5= %C_LIME%[Consigliato]%C_RST%"
-echo     %C_CYAN%[1]%C_RST%  4096  %C_DIM%( 4K)  - Veloce, minima VRAM%C_RST%%REC1%
-echo     %C_CYAN%[2]%C_RST%  8192  %C_DIM%( 8K)  - Chat breve / test rapidi%C_RST%%REC2%
-echo     %C_CYAN%[3]%C_RST% 16384  %C_DIM%(16K)  - Coding standard%C_RST%%REC3%
-echo     %C_CYAN%[4]%C_RST% 32768  %C_DIM%(32K)  - Coding esteso (OpenCode / Pi)%C_RST%%REC4%
-echo     %C_CYAN%[5]%C_RST% 65536  %C_DIM%(64K)  - Sessioni molto lunghe (piu VRAM)%C_RST%%REC5%
+set "REC1=" & set "REC2=" & set "REC3=" & set "REC4=" & set "REC5=" & set "REC6="
+if "%DEF_SEQ%"=="4096"   set "REC1= %C_LIME%[Consigliato]%C_RST%"
+if "%DEF_SEQ%"=="8192"   set "REC2= %C_LIME%[Consigliato]%C_RST%"
+if "%DEF_SEQ%"=="16384"  set "REC3= %C_LIME%[Consigliato]%C_RST%"
+if "%DEF_SEQ%"=="32768"  set "REC4= %C_LIME%[Consigliato]%C_RST%"
+if "%DEF_SEQ%"=="65536"  set "REC5= %C_LIME%[Consigliato]%C_RST%"
+if "%DEF_SEQ%"=="131072" set "REC6= %C_LIME%[Consigliato]%C_RST%"
+echo     %C_CYAN%[1]%C_RST%   4096  %C_DIM%(  4K) - Veloce, minima VRAM%C_RST%%REC1%
+echo     %C_CYAN%[2]%C_RST%   8192  %C_DIM%(  8K) - Chat breve / test rapidi%C_RST%%REC2%
+echo     %C_CYAN%[3]%C_RST%  16384  %C_DIM%( 16K) - Coding standard%C_RST%%REC3%
+echo     %C_CYAN%[4]%C_RST%  32768  %C_DIM%( 32K) - Coding esteso (OpenCode / Pi)%C_RST%%REC4%
+echo     %C_CYAN%[5]%C_RST%  65536  %C_DIM%( 64K) - Sessioni lunghe (piu VRAM)%C_RST%%REC5%
+echo     %C_CYAN%[6]%C_RST% 131072  %C_DIM%(128K) - Ultra-long context (alta VRAM / spillover MoE)%C_RST%%REC6%
 echo.
 
 :ask_ctx
 set "CTX_IN="
-set /p "CTX_IN=  Preset [1-5] o valore libero [Invio = %DEF_SEQ%]: "
+set /p "CTX_IN=  Preset [1-6] o valore libero [Invio = %DEF_SEQ%]: "
 if defined CTX_IN set "CTX_IN=%CTX_IN: =%"
 if not defined CTX_IN (
     set "MAX_SEQ=%DEF_SEQ%"
     goto :ctx_done
 )
-if "%CTX_IN%"=="1" (set "MAX_SEQ=4096"  & goto :ctx_done)
-if "%CTX_IN%"=="2" (set "MAX_SEQ=8192"  & goto :ctx_done)
-if "%CTX_IN%"=="3" (set "MAX_SEQ=16384" & goto :ctx_done)
-if "%CTX_IN%"=="4" (set "MAX_SEQ=32768" & goto :ctx_done)
-if "%CTX_IN%"=="5" (set "MAX_SEQ=65536" & goto :ctx_done)
+if "%CTX_IN%"=="1" (set "MAX_SEQ=4096"   & goto :ctx_done)
+if "%CTX_IN%"=="2" (set "MAX_SEQ=8192"   & goto :ctx_done)
+if "%CTX_IN%"=="3" (set "MAX_SEQ=16384"  & goto :ctx_done)
+if "%CTX_IN%"=="4" (set "MAX_SEQ=32768"  & goto :ctx_done)
+if "%CTX_IN%"=="5" (set "MAX_SEQ=65536"  & goto :ctx_done)
+if "%CTX_IN%"=="6" (set "MAX_SEQ=131072" & goto :ctx_done)
 
 set "CTX_CHK=%CTX_IN%"
 for /f "delims=0123456789" %%X in ("%CTX_CHK%") do set "CTX_CHK="
 if not defined CTX_CHK (
-    echo   %C_AMB%Valore non valido. Inserisci 1-5 oppure un numero intero ^(es. 12288 o 24576^).%C_RST%
+    echo   %C_AMB%Valore non valido. Inserisci 1-6 oppure un numero intero ^(es. 12288 o 24576^).%C_RST%
     goto :ask_ctx
 )
 if %CTX_CHK% LSS 512 (

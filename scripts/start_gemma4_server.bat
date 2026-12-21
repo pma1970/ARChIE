@@ -8,6 +8,7 @@ set "REPO=%~dp0.."
   --model-id gemma4-26b-a4b ^
   --host 127.0.0.1 ^
   --port 8080 ^
-  --max-seq 32768 ^
+  --max-seq 65536 ^
   --max-tokens 16384 ^
-  --chunk 128
+  --chunk 128 ^
+  --tui %*

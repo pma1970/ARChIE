@@ -513,12 +513,81 @@ RenderedChatPrompt render_gemma4_chat_prompt(
 
 }  // namespace
 
+void append_qwen3_coder_tool_xml(std::string& p, const json::Value& tool) {
+    const json::Value* fn = tool.find("function");
+    const json::Value& t = (fn && fn->is_object()) ? *fn : tool;
+    const auto* name_v = t.find("name");
+    if (!name_v || !name_v->is_string()) return;
+
+    p.append("\n<function>\n<name>");
+    p.append(name_v->as_string());
+    p.append("</name>");
+    if (const auto* desc = t.find("description"); desc && desc->is_string()) {
+        p.append("\n<description>");
+        p.append(trim_copy(desc->as_string()));
+        p.append("</description>");
+    }
+    p.append("\n<parameters>");
+    if (const auto* params = t.find("parameters"); params && params->is_object()) {
+        if (const auto* props = params->find("properties"); props && props->is_object()) {
+            for (const auto& [pname, pval] : props->as_object()) {
+                p.append("\n<parameter>\n<name>");
+                p.append(pname);
+                p.append("</name>");
+                if (pval.is_object()) {
+                    if (const auto* tv = pval.find("type"); tv && tv->is_string()) {
+                        p.append("\n<type>");
+                        p.append(tv->as_string());
+                        p.append("</type>");
+                    }
+                    if (const auto* dv = pval.find("description"); dv && dv->is_string()) {
+                        p.append("\n<description>");
+                        p.append(trim_copy(dv->as_string()));
+                        p.append("</description>");
+                    }
+                    if (const auto* ev = pval.find("enum"); ev && ev->is_array() && !ev->as_array().empty()) {
+                        p.append("\n<enum>[");
+                        for (std::size_t i = 0; i < ev->as_array().size(); ++i) {
+                            if (i > 0) p.append(", ");
+                            if (ev->as_array()[i].is_string()) {
+                                p.push_back('`');
+                                p.append(ev->as_array()[i].as_string());
+                                p.push_back('`');
+                            } else {
+                                p.append(json::stringify(ev->as_array()[i]));
+                            }
+                        }
+                        p.append("]</enum>");
+                    }
+                }
+                p.append("\n</parameter>");
+            }
+        }
+        if (const auto* req = params->find("required"); req && req->is_array() && !req->as_array().empty()) {
+            p.append("\n<required>[");
+            for (std::size_t i = 0; i < req->as_array().size(); ++i) {
+                if (i > 0) p.append(", ");
+                if (req->as_array()[i].is_string()) {
+                    p.push_back('`');
+                    p.append(req->as_array()[i].as_string());
+                    p.push_back('`');
+                } else {
+                    p.append(json::stringify(req->as_array()[i]));
+                }
+            }
+            p.append("]</required>");
+        }
+    }
+    p.append("\n</parameters>\n</function>");
+}
+
 RenderedChatPrompt render_qwen35_chat_prompt(
     const json::Value& request_obj,
     bool default_enable_thinking,
     bool is_qwen4,
     const std::string& default_system_prompt,
-    bool is_gemma4) {
+    bool is_gemma4,
+    bool is_qwen3_coder) {
     const auto* msgs_v = request_obj.find("messages");
     if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
         throw std::invalid_argument("Request JSON missing non-empty 'messages' array.");
@@ -562,38 +631,73 @@ RenderedChatPrompt render_qwen35_chat_prompt(
 
     if (has_tools) {
         p.append("<|im_start|>system\n");
-        p.append("# Tools\n\nYou have access to the following functions:\n\n<tools>");
-        for (const auto& tool : tools_v->as_array()) {
-            p.push_back('\n');
-            p.append(json::stringify(tool));
+        if (is_qwen3_coder) {
+            if (!first_sys.empty()) {
+                p.append(first_sys);
+            } else {
+                p.append("You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.");
+            }
+            p.append("\n\nYou have access to the following functions:\n\n<tools>");
+            for (const auto& tool : tools_v->as_array()) {
+                append_qwen3_coder_tool_xml(p, tool);
+            }
+            p.append("\n</tools>\n\n");
+            p.append("If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+                     "<tool_call>\n"
+                     "<function=example_function_name>\n"
+                     "<parameter=example_parameter_1>\n"
+                     "value_1\n"
+                     "</parameter>\n"
+                     "<parameter=example_parameter_2>\n"
+                     "This is the value for the second parameter\n"
+                     "that can span\n"
+                     "multiple lines\n"
+                     "</parameter>\n"
+                     "</function>\n"
+                     "</tool_call>\n\n"
+                     "<IMPORTANT>\n"
+                     "Reminder:\n"
+                     "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+                     "- Required parameters MUST be specified\n"
+                     "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+                     "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                     "</IMPORTANT>");
+            p.append("<|im_end|>\n");
+            res.system_prefix = p;
+        } else {
+            p.append("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+            for (const auto& tool : tools_v->as_array()) {
+                p.push_back('\n');
+                p.append(json::stringify(tool));
+            }
+            p.append("\n</tools>\n\n");
+            p.append("If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+                     "<tool_call>\n"
+                     "<function=example_function_name>\n"
+                     "<parameter=example_parameter_1>\n"
+                     "value_1\n"
+                     "</parameter>\n"
+                     "<parameter=example_parameter_2>\n"
+                     "This is the value for the second parameter\n"
+                     "that can span\n"
+                     "multiple lines\n"
+                     "</parameter>\n"
+                     "</function>\n"
+                     "</tool_call>\n\n"
+                     "<IMPORTANT>\n"
+                     "Reminder:\n"
+                     "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+                     "- Required parameters MUST be specified\n"
+                     "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+                     "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                     "</IMPORTANT>");
+            if (!first_sys.empty()) {
+                p.append("\n\n");
+                p.append(first_sys);
+            }
+            p.append("<|im_end|>\n");
+            res.system_prefix = p;
         }
-        p.append("\n</tools>\n\n");
-        p.append("If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
-                 "<tool_call>\n"
-                 "<function=example_function_name>\n"
-                 "<parameter=example_parameter_1>\n"
-                 "value_1\n"
-                 "</parameter>\n"
-                 "<parameter=example_parameter_2>\n"
-                 "This is the value for the second parameter\n"
-                 "that can span\n"
-                 "multiple lines\n"
-                 "</parameter>\n"
-                 "</function>\n"
-                 "</tool_call>\n\n"
-                 "<IMPORTANT>\n"
-                 "Reminder:\n"
-                 "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
-                 "- Required parameters MUST be specified\n"
-                 "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
-                 "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
-                 "</IMPORTANT>");
-        if (!first_sys.empty()) {
-            p.append("\n\n");
-            p.append(first_sys);
-        }
-        p.append("<|im_end|>\n");
-        res.system_prefix = p;
     } else if (!first_sys.empty()) {
         p.append("<|im_start|>system\n");
         p.append(first_sys);
@@ -654,7 +758,10 @@ RenderedChatPrompt render_qwen35_chat_prompt(
     }
 
     p.append("<|im_start|>assistant\n");
-    if (is_qwen4) {
+    if (is_qwen3_coder) {
+        // Qwen3-Coder-30B-A3B-Instruct is pure non-thinking Instruct (exact match with Unsloth/Qwen chat_template)
+        res.starts_in_thinking = false;
+    } else if (is_qwen4) {
         // Exact official Qwen 4 GGUF chat_template: `<think>` (on) or `<think></think>` (off), NO extra newlines!
         if (enable_thinking) {
             p.append("<think>");

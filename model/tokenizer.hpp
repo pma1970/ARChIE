@@ -22,12 +22,13 @@ public:
     std::string decode(const std::vector<std::int32_t>& ids, bool skip_special = false) const;
     std::string decode_token(std::int32_t id, bool skip_special = false) const;
 
-    // Formats a standard Qwen ChatML prompt (optional thinking mode prefix).
+    // Formats a standard Qwen ChatML prompt (optional thinking mode prefix; pure Instruct when is_qwen3_coder=true).
     static std::string format_qwen_chat(
         std::string_view system_prompt,
         std::string_view user_prompt,
         bool enable_thinking = true,
-        bool is_qwen4 = false);
+        bool is_qwen4 = false,
+        bool is_qwen3_coder = false);
 
     // Formats a standard Gemma 4 turn prompt (exact match with Gemma 4 chat_template).
     static std::string format_gemma4_chat(

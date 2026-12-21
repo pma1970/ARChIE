@@ -2,7 +2,7 @@
 
 **English** | **[Italiano](README.it.md)**
 
-A minimal, modular, high-performance **C++20 / SYCL (Intel oneAPI)** LLM inference engine and local OpenAI-compatible HTTP/SSE server built from scratch for **Intel Arc Xe2 / Panther Lake integrated GPUs** with unified memory, optimized for the **Qwen 3.5**, **Qwen 4 (`qwen4exp`)**, and **Gemma 4 (`gemma4`)** model families and local coding agents (**OpenCode** & **Pi Coding Agent**).
+A minimal, modular, high-performance **C++20 / SYCL (Intel oneAPI)** LLM inference engine and local OpenAI-compatible HTTP/SSE server built from scratch for **Intel Arc Xe2 / Panther Lake integrated GPUs** with unified memory, optimized for **Qwen 3-Coder (`qwen3moe`)**, **Qwen 3.5**, **Qwen 4 (`qwen4exp`)**, and **Gemma 4 (`gemma4`)** model families and local coding agents (**OpenCode** & **Pi Coding Agent**).
 
 ---
 
@@ -18,6 +18,9 @@ A minimal, modular, high-performance **C++20 / SYCL (Intel oneAPI)** LLM inferen
   - **Heterogeneous SWA / Global Attention**: 25 Sliding-Window layers (`W=1024` circular ring-buffer KV, 8 KV heads × 256d) + 5 Global layers (2 KV heads × **512d**, shared `V=K` before norm, proportional NeoX RoPE via `rope_freqs`, weightless V-RMSNorm, `scale=1.0`) + **512d 2-stage Split-KV FlashDecoding**.
   - **Dual Parallel GeGLU FFN**: Shared dense GeGLU MLP + `128×8` MoE GeGLU with `ffn_gate_inp.scale`, `ffn_down_exps.scale`, `layer_output_scale`, and final logit soft-capping (`30.0 * tanh(x / 30.0)`).
   - **Native Gemma 4 SPM-BPE Tokenizer, Chat Template & DSL Tool-Calling Parser** (`<|channel>thought\n...<channel|>`, `<|tool_call>call:name{k:<|"|>v<|"|>}<tool_call|>`, automatic `<turn|>` / `<|tool_response>` stop handling).
+- **Full Qwen3-Coder (`qwen3moe`, e.g. `Qwen3-Coder-30B-A3B-Instruct`) Support**
+  - 48 pure Full-GQA layers (`32 Q / 4 KV × 128d`, QK-Norm + full NeoX RoPE) + pure `128×8` SwiGLU MoE (`3.3B` active params) packed in `q4_g128_hq` (`15.76 GiB`, Attention + LM Head in 8-bit `Q8_ARC_G32`).
+  - Official non-thinking Instruct template + XML `<tools><function>` schema & `<tool_call><function=...>` streaming parser for zero-latency agentic coding.
 - **Full Qwen 4 (`qwen4exp`) & Qwen 3.5 Support**
   - **4-stream mHC Hyper-Connections** (`hc=4, low_rank=256`).
   - **Zero-VRAM PLE / Engram sidecar** (`model/ple_sidecar.*`): Win32 `mmap` + `PrefetchVirtualMemory()` parallel NVMe prefetch over `10.7 GiB` `IQ4_NL` n-gram tables with `0 B` GPU VRAM overhead.
@@ -128,6 +131,14 @@ uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
   --input path\to\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
   --output models\gemma4-26b-a4b.q4arc ^
   --mode q4_g32
+```
+
+### Qwen3-Coder-30B-A3B-Instruct (`Q4_K_M` — Mixed-Precision HQ `q4_g128_hq`)
+```bat
+uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
+  --input path\to\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf ^
+  --output models\qwen3-coder-30b-a3b.q4arc ^
+  --mode q4_g128_hq
 ```
 
 ### Qwen3.5-35B-A3B or Qwen3.5-9B

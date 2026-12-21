@@ -15,12 +15,13 @@ struct RenderedChatPrompt {
 };
 
 // Renders OpenAI `/v1/chat/completions` `messages` and optional `tools` JSON values
-// into Qwen 3.5 / Qwen 4 ChatML + XML tool-calling OR Gemma 4 native turn + DSL tool-calling format.
+// into Qwen 3.5 / Qwen 4 / Qwen3-Coder ChatML + XML tool-calling OR Gemma 4 native format.
 RenderedChatPrompt render_qwen35_chat_prompt(
     const json::Value& request_obj,
     bool default_enable_thinking = true,
     bool is_qwen4 = false,
     const std::string& default_system_prompt = "",
-    bool is_gemma4 = false);
+    bool is_gemma4 = false,
+    bool is_qwen3_coder = false);
 
 }  // namespace iearc::server

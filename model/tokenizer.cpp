@@ -595,7 +595,8 @@ std::string BpeTokenizer::format_qwen_chat(
     std::string_view system_prompt,
     std::string_view user_prompt,
     bool enable_thinking,
-    bool is_qwen4) {
+    bool is_qwen4,
+    bool is_qwen3_coder) {
     std::string s;
     if (!system_prompt.empty()) {
         s.append("<|im_start|>system\n");
@@ -605,6 +606,10 @@ std::string BpeTokenizer::format_qwen_chat(
     s.append("<|im_start|>user\n");
     s.append(user_prompt);
     s.append("<|im_end|>\n<|im_start|>assistant\n");
+    if (is_qwen3_coder) {
+        // Qwen3-Coder-Instruct is pure non-thinking Instruct (no <think> tag)
+        return s;
+    }
     if (is_qwen4) {
         s.append(enable_thinking ? "<think>" : "<think></think>");
     } else if (!enable_thinking) {

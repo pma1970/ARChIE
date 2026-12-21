@@ -70,10 +70,11 @@ struct Qwen35Config {
     bool is_moe() const noexcept { return expert_count > 0; }
     bool is_qwen4() const noexcept { return hc_mult > 1; }
     bool is_gemma4() const noexcept { return architecture == "gemma4"; }
+    bool is_qwen3_moe() const noexcept { return architecture == "qwen3moe"; }
     bool has_qsa() const noexcept { return qsa_kpool > 0 && qsa_idx_heads > 0 && qsa_idx_dim > 0 && qsa_top_k > 0; }
 
     bool is_full_attention_layer(std::size_t layer) const noexcept {
-        if (is_gemma4()) return true;
+        if (is_gemma4() || is_qwen3_moe()) return true;
         return ((layer + 1) % full_attention_interval) == 0;
     }
 
@@ -99,6 +100,9 @@ struct Qwen35Config {
         if (has_qsa()) {
             sc.qsa_kpool = qsa_kpool;
             sc.qsa_idx_dim = qsa_idx_dim;
+        }
+        if (is_qwen3_moe()) {
+            sc.full_attention_interval = 1;
         }
         if (is_gemma4()) {
             sc.is_gemma4 = true;

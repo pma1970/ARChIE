@@ -545,17 +545,19 @@ Qwen35Config Qwen35Model::parse_config(const Q4ArcFile& file) {
     c.n_q_heads = get_u("attention.head_count", 16);
     c.n_kv_heads = get_u("attention.head_count_kv", 4);
     c.attn_head_dim = get_u("attention.key_length", 256);
-    c.rope_dim = get_u("rope.dimension_count", 64);
+    c.rope_dim = get_u("rope.dimension_count", c.is_qwen3_moe() ? c.attn_head_dim : 64);
     c.rope_freq_base = get_f("rope.freq_base", 10000000.0f);
     c.rms_eps = get_f("attention.layer_norm_rms_epsilon", 1e-6f);
-    c.full_attention_interval = get_u("full_attention_interval", 4);
+    c.full_attention_interval = c.is_qwen3_moe() ? 1 : get_u("full_attention_interval", 4);
 
-    if (c.is_gemma4()) {
+    if (c.is_gemma4() || c.is_qwen3_moe()) {
         c.ssm_conv_kernel = 0;
         c.ssm_state_size = 0;
         c.ssm_group_count = 0;
         c.ssm_time_step_rank = 0;
         c.ssm_inner_size = 0;
+    }
+    if (c.is_gemma4()) {
 
         c.attn_head_dim_swa = get_u("attention.key_length_swa", 256);
         c.rope_dim_swa = get_u("rope.dimension_count_swa", c.attn_head_dim_swa);
@@ -593,7 +595,7 @@ Qwen35Config Qwen35Model::parse_config(const Q4ArcFile& file) {
         } else {
             c.n_kv_heads_swa = c.n_kv_heads;
         }
-    } else {
+    } else if (!c.is_qwen3_moe()) {
         c.ssm_conv_kernel = get_u("ssm.conv_kernel", 4);
         c.ssm_state_size = get_u("ssm.state_size", 128);
         c.ssm_group_count = get_u("ssm.group_count", 16);
@@ -787,7 +789,11 @@ Qwen35Model::Qwen35Model(
             }
         } else {
             load_tensor(file, p + "attn_norm.weight", lw.attn_norm, weight_alloc_kind, tracker);
-            load_tensor(file, p + "post_attention_norm.weight", lw.post_attn_norm, weight_alloc_kind, tracker);
+            if (file.has_tensor(p + "post_attention_norm.weight")) {
+                load_tensor(file, p + "post_attention_norm.weight", lw.post_attn_norm, weight_alloc_kind, tracker);
+            } else {
+                load_tensor(file, p + "ffn_norm.weight", lw.post_attn_norm, weight_alloc_kind, tracker);
+            }
         }
 
         if (lw.is_full_attn) {
@@ -825,10 +831,12 @@ Qwen35Model::Qwen35Model(
 
         if (cfg_.is_moe()) {
             load_tensor(file, p + "ffn_gate_inp.weight", lw.ffn_gate_inp, weight_alloc_kind, tracker);
-            load_tensor(file, p + "ffn_gate_inp_shexp.weight", lw.ffn_gate_inp_shexp, weight_alloc_kind, tracker);
-            load_tensor(file, p + "ffn_gate_shexp.weight", lw.ffn_gate_shexp, weight_alloc_kind, tracker);
-            load_tensor(file, p + "ffn_up_shexp.weight", lw.ffn_up_shexp, weight_alloc_kind, tracker);
-            load_tensor(file, p + "ffn_down_shexp.weight", lw.ffn_down_shexp, weight_alloc_kind, tracker);
+            if (cfg_.shared_expert_ffn_size > 0 && file.has_tensor(p + "ffn_gate_shexp.weight")) {
+                load_tensor(file, p + "ffn_gate_inp_shexp.weight", lw.ffn_gate_inp_shexp, weight_alloc_kind, tracker);
+                load_tensor(file, p + "ffn_gate_shexp.weight", lw.ffn_gate_shexp, weight_alloc_kind, tracker);
+                load_tensor(file, p + "ffn_up_shexp.weight", lw.ffn_up_shexp, weight_alloc_kind, tracker);
+                load_tensor(file, p + "ffn_down_shexp.weight", lw.ffn_down_shexp, weight_alloc_kind, tracker);
+            }
         } else {
             load_tensor(file, p + "ffn_gate.weight", lw.ffn_gate, weight_alloc_kind, tracker);
             load_tensor(file, p + "ffn_up.weight", lw.ffn_up, weight_alloc_kind, tracker);
@@ -881,13 +889,13 @@ Qwen35Model::Qwen35Model(
     // Pre-allocate reusable activation scratch buffers (zero heap alloc during inference!)
     const std::size_t M = max_prefill_chunk_;
     const std::size_t max_head_dim = std::max(cfg_.attn_head_dim, cfg_.attn_head_dim_swa);
-    const std::size_t q_gate_dim = cfg_.is_gemma4()
+    const std::size_t q_gate_dim = (cfg_.is_gemma4() || cfg_.is_qwen3_moe())
         ? (cfg_.n_q_heads * max_head_dim)
         : (cfg_.n_q_heads * 2 * cfg_.attn_head_dim);
     const std::size_t kv_dim = std::max(
         cfg_.n_kv_heads * cfg_.attn_head_dim,
         cfg_.n_kv_heads_swa * cfg_.attn_head_dim_swa);
-    const std::size_t ssm_qkv_dim = cfg_.is_gemma4()
+    const std::size_t ssm_qkv_dim = (cfg_.is_gemma4() || cfg_.is_qwen3_moe())
         ? 0
         : (2 * cfg_.ssm_group_count * cfg_.ssm_state_size + cfg_.ssm_inner_size);
     const std::size_t attn_out_dim =
@@ -906,11 +914,11 @@ Qwen35Model::Qwen35Model(
     x_norm_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.hidden_size * sizeof(float), AllocKind::Device, tracker, "x_norm");
     q_or_qkv_buf_ = UsmBuffer::allocate(
         ctx_, M * std::max(q_gate_dim, ssm_qkv_dim) * sizeof(float), AllocKind::Device, tracker, "q_qkv");
-    if (!cfg_.is_gemma4()) {
+    if (!cfg_.is_gemma4() && !cfg_.is_qwen3_moe()) {
         qkv_conv_buf_ = UsmBuffer::allocate(ctx_, M * ssm_qkv_dim * sizeof(float), AllocKind::Device, tracker, "qkv_conv");
         alpha_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.ssm_time_step_rank * sizeof(float), AllocKind::Device, tracker, "alpha");
         beta_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.ssm_time_step_rank * sizeof(float), AllocKind::Device, tracker, "beta");
-    } else {
+    } else if (cfg_.is_gemma4()) {
         gemma_res_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.hidden_size * sizeof(float), AllocKind::Device, tracker, "gemma_res");
     }
     kv_or_z_buf_ = UsmBuffer::allocate(
@@ -1064,10 +1072,15 @@ void Qwen35Model::forward_chunk(
 
     const std::size_t H = cfg_.hidden_size;
     const std::size_t I = cfg_.intermediate_size;
-    const std::size_t q_gate_dim = cfg_.n_q_heads * 2 * cfg_.attn_head_dim;
+    const bool has_attn_gate = !cfg_.is_qwen3_moe();
+    const std::size_t q_proj_dim = has_attn_gate
+        ? (cfg_.n_q_heads * 2 * cfg_.attn_head_dim)
+        : (cfg_.n_q_heads * cfg_.attn_head_dim);
+    const std::size_t q_stride = has_attn_gate ? (2 * cfg_.attn_head_dim) : cfg_.attn_head_dim;
     const std::size_t kv_dim = cfg_.n_kv_heads * cfg_.attn_head_dim;
-    const std::size_t ssm_qkv_dim =
-        2 * cfg_.ssm_group_count * cfg_.ssm_state_size + cfg_.ssm_inner_size;
+    const std::size_t ssm_qkv_dim = cfg_.is_qwen3_moe()
+        ? 0
+        : (2 * cfg_.ssm_group_count * cfg_.ssm_state_size + cfg_.ssm_inner_size);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.attn_head_dim));
 
     // 1. Token embeddings -> x[M, H] (with optional multimodal vision embedding override!)
@@ -1175,15 +1188,15 @@ void Qwen35Model::forward_chunk(
             float* k_buf = kv_or_z;
             float* v_buf = kv_or_z + M * kv_dim;
 
-            linear_f32(q, x_norm, lw.attn_q, q_or_qkv, M, q_gate_dim, H);
+            linear_f32(q, x_norm, lw.attn_q, q_or_qkv, M, q_proj_dim, H);
             linear_f32(q, x_norm, lw.attn_k, k_buf, M, kv_dim, H);
             linear_f32(q, x_norm, lw.attn_v, v_buf, M, kv_dim, H);
 
-            // In-place Q-RMSNorm + Partial NeoX/3D-IMRoPE on interleaved [Q(256), gate(256)]
+            // In-place Q-RMSNorm + Partial/Full NeoX/3D-IMRoPE (interleaved [Q, gate] for Qwen3.5/4, pure Q for Qwen3-MoE)
             kernels::partial_rope_f32(
                 q, q_or_qkv, lw.attn_q_norm.ptr<float>(), q_or_qkv, pos_ptr,
                 M, cfg_.n_q_heads, cfg_.attn_head_dim, cfg_.rope_dim,
-                cfg_.rope_freq_base, cfg_.rms_eps, 0.0f, 2 * cfg_.attn_head_dim, mrope_ptr);
+                cfg_.rope_freq_base, cfg_.rms_eps, 0.0f, q_stride, mrope_ptr);
 
             // Fused K-RMSNorm + Partial NeoX/3D-IMRoPE + FP16 KV Cache Write
             kernels::rope_and_kv_write_fp16(
@@ -1234,17 +1247,17 @@ void Qwen35Model::forward_chunk(
                 }
             }
 
-            // Causal GQA Attention + fused output gate + FlashDecoding Split-KV (+ QSA sparse when > 2048)
+            // Causal GQA Attention + optional output gate + FlashDecoding Split-KV (+ QSA sparse when > 2048)
             kernels::attention_gqa_causal_f32(
                 q,
                 q_or_qkv,
-                q_or_qkv + cfg_.attn_head_dim,
+                has_attn_gate ? (q_or_qkv + cfg_.attn_head_dim) : nullptr,
                 state.k_cache(l),
                 state.v_cache(l),
                 attn_out,
                 pos_ptr,
                 M, cfg_.n_q_heads, cfg_.n_kv_heads, cfg_.attn_head_dim, attn_scale,
-                2 * cfg_.attn_head_dim, 2 * cfg_.attn_head_dim,
+                q_stride, has_attn_gate ? q_stride : 0,
                 (M == 1) ? &flash_scratch_ : nullptr,
                 start_pos + M,
                 qsa_sel_blks, qsa_sel_cnts, qsa_n_top_blks, cfg_.qsa_kpool);
@@ -1292,12 +1305,13 @@ void Qwen35Model::forward_chunk(
 
         if (do_profile) prof_attn_ms += prof_dt(t_attn0, prof_mark());
 
-        // FFN block: MoE 256x8 + Shared Expert OR Dense SwiGLU
+        // FFN block: MoE (256x8 + Shared Expert, or 128x8 pure MoE for Qwen3-MoE) OR Dense SwiGLU
         if (cfg_.is_moe()) {
             const auto t_moe0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
             const std::size_t sh_I = cfg_.shared_expert_ffn_size;
+            const bool has_shexp = (sh_I > 0 && lw.ffn_gate_shexp.data != nullptr);
             const bool fuse_shexp =
-                (!is_q4 && M == 1 && is_q4_dtype(lw.ffn_gate_shexp.dtype) && is_q4_dtype(lw.ffn_up_shexp.dtype));
+                (has_shexp && !is_q4 && M == 1 && is_q4_dtype(lw.ffn_gate_shexp.dtype) && is_q4_dtype(lw.ffn_up_shexp.dtype));
 
             if (is_q4) {
                 run_hc_mix(res_hc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, TensorView{}, lw.hc_ffn_up, x_norm, hc_inject, M);
@@ -1424,22 +1438,24 @@ void Qwen35Model::forward_chunk(
                 if (do_profile) prof_moe_cpu_ms += prof_dt(t_moe0, prof_mark());
             }
 
-            // 2) Shared expert with sigmoid scalar gate accumulated into x
+            // 2) Optional shared expert with sigmoid scalar gate accumulated into x
             const auto t_sh0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
-            if (!fuse_shexp) {
-                if (M <= 8 && is_q8_dtype(lw.ffn_gate_shexp.dtype) && is_q8_dtype(lw.ffn_up_shexp.dtype)) {
-                    kernels::gate_up_swiglu_q8_arc_f32(
-                        q, x_norm, lw.ffn_gate_shexp, lw.ffn_up_shexp, ffn_gate, M, sh_I, H);
-                } else {
-                    linear_f32(q, x_norm, lw.ffn_gate_shexp, ffn_gate, M, sh_I, H);
-                    linear_f32(q, x_norm, lw.ffn_up_shexp, ffn_up, M, sh_I, H);
-                    kernels::swiglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * sh_I);
+            if (has_shexp) {
+                if (!fuse_shexp) {
+                    if (M <= 8 && is_q8_dtype(lw.ffn_gate_shexp.dtype) && is_q8_dtype(lw.ffn_up_shexp.dtype)) {
+                        kernels::gate_up_swiglu_q8_arc_f32(
+                            q, x_norm, lw.ffn_gate_shexp, lw.ffn_up_shexp, ffn_gate, M, sh_I, H);
+                    } else {
+                        linear_f32(q, x_norm, lw.ffn_gate_shexp, ffn_gate, M, sh_I, H);
+                        linear_f32(q, x_norm, lw.ffn_up_shexp, ffn_up, M, sh_I, H);
+                        kernels::swiglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * sh_I);
+                    }
                 }
+                linear_f32(q, ffn_gate, lw.ffn_down_shexp, moe_shexp_out_.as<float>(), M, H, sh_I);
+                kernels::moe_add_gated_shared_expert_f32(
+                    q, x_norm, lw.ffn_gate_inp_shexp.ptr<float>(),
+                    moe_shexp_out_.as<float>(), x, M, H);
             }
-            linear_f32(q, ffn_gate, lw.ffn_down_shexp, moe_shexp_out_.as<float>(), M, H, sh_I);
-            kernels::moe_add_gated_shared_expert_f32(
-                q, x_norm, lw.ffn_gate_inp_shexp.ptr<float>(),
-                moe_shexp_out_.as<float>(), x, M, H);
             if (is_q4) {
                 kernels::hc_post_combine_f32(q, res_hc, x, hc_inject, M, hc, H);
             }

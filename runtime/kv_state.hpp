@@ -34,12 +34,36 @@ struct HybridStateConfig {
     std::size_t qsa_kpool = 0;          // 4 for Qwen4-35B-A3B
     std::size_t qsa_idx_dim = 0;        // 128 for Qwen4-35B-A3B
 
+    // Optional Gemma 4 heterogeneous SWA/Global KV cache (zero SSM layers!)
+    bool is_gemma4 = false;
+    std::size_t swa_window = 0;         // 1024 for Gemma 4 26B-A4B
+    std::size_t swa_ring_size = 0;      // 1040 (1024 + 16 speculative rollback slack)
+    std::size_t n_kv_heads_swa = 0;     // 8
+    std::size_t attn_head_dim_swa = 0;  // 256
+    std::vector<std::uint8_t> is_swa_layer;
+
     bool is_full_attention_layer(std::size_t layer) const noexcept {
+        if (is_gemma4) return true;
         return ((layer + 1) % full_attention_interval) == 0;
+    }
+
+    bool layer_is_swa(std::size_t layer) const noexcept {
+        return is_gemma4 && layer < is_swa_layer.size() && is_swa_layer[layer] != 0;
     }
 
     // Exact USM Device footprint of one HybridSequenceState (KV + QSA + DeltaNet + Conv + PLE)
     std::uint64_t estimate_state_bytes() const noexcept {
+        if (is_gemma4) {
+            std::uint64_t total = 0;
+            const std::uint64_t swa_kv =
+                static_cast<std::uint64_t>(swa_ring_size) * n_kv_heads_swa * attn_head_dim_swa * sizeof(sycl::half);
+            const std::uint64_t glb_kv =
+                static_cast<std::uint64_t>(max_seq_len) * n_kv_heads * attn_head_dim * sizeof(sycl::half);
+            for (std::size_t l = 0; l < n_layers; ++l) {
+                total += 2ULL * (layer_is_swa(l) ? swa_kv : glb_kv);
+            }
+            return total;
+        }
         std::uint64_t n_attn = 0, n_ssm = 0;
         for (std::size_t l = 0; l < n_layers; ++l) {
             if (is_full_attention_layer(l)) ++n_attn;

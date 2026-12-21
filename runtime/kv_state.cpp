@@ -25,18 +25,25 @@ HybridSequenceState::HybridSequenceState(
 
     std::size_t n_attn = 0;
     std::size_t n_ssm = 0;
+    std::uint64_t total_kv_bytes = 0;
+    const std::size_t swa_kv_bytes = cfg_.is_gemma4
+        ? (cfg_.swa_ring_size * cfg_.n_kv_heads_swa * cfg_.attn_head_dim_swa * sizeof(sycl::half))
+        : 0;
     for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
         if (cfg_.is_full_attention_layer(l)) {
             attn_layer_map_[l] = static_cast<int>(n_attn++);
+            const std::size_t layer_kv = cfg_.layer_is_swa(l) ? swa_kv_bytes : kv_layer_bytes_;
             k_caches_.push_back(UsmBuffer::allocate(
-                ctx, kv_layer_bytes_, AllocKind::Device, tracker, "k_cache_" + std::to_string(l)));
+                ctx, layer_kv, AllocKind::Device, tracker, "k_cache_" + std::to_string(l)));
             v_caches_.push_back(UsmBuffer::allocate(
-                ctx, kv_layer_bytes_, AllocKind::Device, tracker, "v_cache_" + std::to_string(l)));
+                ctx, layer_kv, AllocKind::Device, tracker, "v_cache_" + std::to_string(l)));
+            total_kv_bytes += 2ULL * layer_kv;
             if (has_qsa) {
                 qsa_k_raw_caches_.push_back(UsmBuffer::allocate(
                     ctx, qsa_raw_bytes, AllocKind::Device, tracker, "qsa_k_raw_" + std::to_string(l)));
                 qsa_k_pool_caches_.push_back(UsmBuffer::allocate(
                     ctx, qsa_pool_bytes, AllocKind::Device, tracker, "qsa_k_pool_" + std::to_string(l)));
+                total_kv_bytes += qsa_raw_bytes + qsa_pool_bytes;
             }
         } else {
             ssm_layer_map_[l] = static_cast<int>(n_ssm++);
@@ -54,7 +61,7 @@ HybridSequenceState::HybridSequenceState(
     }
 
     const std::uint64_t total_bytes =
-        static_cast<std::uint64_t>(n_attn) * (2 * kv_layer_bytes_ + qsa_raw_bytes + qsa_pool_bytes) +
+        total_kv_bytes +
         static_cast<std::uint64_t>(n_ssm) * (ssm_layer_bytes_ + conv_layer_bytes_) +
         ple_bytes;
 
@@ -126,10 +133,17 @@ void HybridSequenceState::copy_from(
     }
     const std::size_t kv_copy_bytes =
         prefix_len * cfg_.n_kv_heads * cfg_.attn_head_dim * sizeof(sycl::half);
-    for (std::size_t i = 0; i < k_caches_.size(); ++i) {
-        if (kv_copy_bytes > 0) {
-            q.memcpy(k_caches_[i].data(), src.k_caches_[i].data(), kv_copy_bytes);
-            q.memcpy(v_caches_[i].data(), src.v_caches_[i].data(), kv_copy_bytes);
+    for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
+        const int idx = attn_layer_map_[l];
+        if (idx < 0) continue;
+        const std::size_t i = static_cast<std::size_t>(idx);
+        const std::size_t bytes = cfg_.layer_is_swa(l)
+            ? std::min(k_caches_[i].bytes(),
+                       prefix_len * cfg_.n_kv_heads_swa * cfg_.attn_head_dim_swa * sizeof(sycl::half))
+            : kv_copy_bytes;
+        if (bytes > 0) {
+            q.memcpy(k_caches_[i].data(), src.k_caches_[i].data(), bytes);
+            q.memcpy(v_caches_[i].data(), src.v_caches_[i].data(), bytes);
         }
     }
     if (!qsa_k_raw_caches_.empty() && !src.qsa_k_raw_caches_.empty() && prefix_len > 0) {

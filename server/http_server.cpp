@@ -430,7 +430,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 }
 
                 const RenderedChatPrompt rendered = render_qwen35_chat_prompt(
-                    jreq, cfg_.default_enable_thinking, model_.config().is_qwen4(), cfg_.default_system_prompt);
+                    jreq, cfg_.default_enable_thinking, model_.config().is_qwen4(),
+                    cfg_.default_system_prompt, model_.config().is_gemma4());
                 std::vector<std::int32_t> prompt_tokens =
                     tokenizer_.encode(rendered.full_prompt, /*parse_special=*/true);
 
@@ -605,7 +606,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
 
                 // Prepare incremental parser + streaming/accumulation buffers
-                QwenStreamParser parser(rendered.starts_in_thinking);
+                QwenStreamParser parser(rendered.starts_in_thinking, model_.config().is_gemma4());
                 std::vector<StreamEvent> events;
                 std::string full_content;
                 std::string full_reasoning;

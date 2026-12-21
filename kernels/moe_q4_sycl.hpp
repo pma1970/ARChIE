@@ -26,7 +26,8 @@ sycl::event moe_router_topk_f32(
     std::size_t n_experts,
     std::size_t top_k,
     bool norm_topk_prob = true,
-    float* router_logits_scratch = nullptr);
+    float* router_logits_scratch = nullptr,
+    const float* per_expert_scale = nullptr);  // optional [n_experts] Gemma4 down_exps.scale
 
 // Fused MoE Expert Gate + Up + SwiGLU over 3D Q4_ARC expert tensors:
 //   W_gate_exps: [n_experts, moe_inter, hidden_size] (Q4_ARC_G32 or Q4_ARC_G128)
@@ -44,7 +45,8 @@ sycl::event moe_gate_up_swiglu_q4_arc_f32(
     std::size_t M,
     std::size_t top_k,
     std::size_t moe_inter,
-    std::size_t hidden_size);
+    std::size_t hidden_size,
+    bool use_geglu = false);
 
 // Fused MoE Expert Down projection + weighted sum over top_k experts + residual add:
 //   W_down_exps:  [n_experts, hidden_size, moe_inter] (Q4_ARC_G32 or Q4_ARC_G128)

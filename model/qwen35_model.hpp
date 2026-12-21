@@ -58,12 +58,27 @@ struct Qwen35Config {
     std::size_t qsa_idx_dim = 0;      // 128
     std::size_t qsa_top_k = 0;        // 2048 -> 512 pooled blocks
 
+    // Gemma 4 heterogeneous SWA/Global attention + final logit softcapping
+    std::size_t attn_head_dim_swa = 0;   // 256
+    std::size_t n_kv_heads_swa = 0;      // 8
+    std::size_t rope_dim_swa = 0;        // 256
+    float rope_freq_base_swa = 10000.0f;
+    std::size_t sliding_window = 0;      // 1024
+    float final_logit_softcapping = 0.0f; // 30.0
+    std::vector<std::uint8_t> is_swa_layer;
+
     bool is_moe() const noexcept { return expert_count > 0; }
     bool is_qwen4() const noexcept { return hc_mult > 1; }
+    bool is_gemma4() const noexcept { return architecture == "gemma4"; }
     bool has_qsa() const noexcept { return qsa_kpool > 0 && qsa_idx_heads > 0 && qsa_idx_dim > 0 && qsa_top_k > 0; }
 
     bool is_full_attention_layer(std::size_t layer) const noexcept {
+        if (is_gemma4()) return true;
         return ((layer + 1) % full_attention_interval) == 0;
+    }
+
+    bool layer_is_swa(std::size_t layer) const noexcept {
+        return is_gemma4() && layer < is_swa_layer.size() && is_swa_layer[layer] != 0;
     }
 
     HybridStateConfig to_state_config(std::size_t max_seq_len) const noexcept {
@@ -84,6 +99,14 @@ struct Qwen35Config {
         if (has_qsa()) {
             sc.qsa_kpool = qsa_kpool;
             sc.qsa_idx_dim = qsa_idx_dim;
+        }
+        if (is_gemma4()) {
+            sc.is_gemma4 = true;
+            sc.swa_window = sliding_window;
+            sc.swa_ring_size = sliding_window + 16;  // +16 speculative rollback safety slack
+            sc.n_kv_heads_swa = n_kv_heads_swa;
+            sc.attn_head_dim_swa = attn_head_dim_swa;
+            sc.is_swa_layer = is_swa_layer;
         }
         return sc;
     }
@@ -205,6 +228,18 @@ private:
         TensorView ple_norm_query; // [hc * hidden] F32
         TensorView ple_norm_conv;  // [hc * hidden] F32
         TensorView ple_conv1d;     // [hc * hidden, 4] F32
+
+        // Gemma 4 dual-path FFN/MoE norms & scales
+        bool is_swa = false;
+        bool has_attn_v = true;
+        TensorView ffn_norm;             // [hidden] F32
+        TensorView pre_ffw_norm_2;       // [hidden] F32
+        TensorView post_ffw_norm_1;      // [hidden] F32
+        TensorView post_ffw_norm_2;      // [hidden] F32
+        TensorView post_ffw_norm;        // [hidden] F32
+        TensorView ffn_gate_inp_scale;   // [hidden] F32
+        TensorView ffn_down_exps_scale;  // [n_experts] F32
+        TensorView layer_output_scale;   // [1] F32
     };
 
     void load_tensor(
@@ -224,6 +259,12 @@ private:
         const float* custom_embd_override = nullptr,
         const std::uint8_t* is_custom_mask = nullptr,
         const std::int32_t* mrope_pos_override = nullptr);
+    void forward_chunk_gemma4(
+        const std::int32_t* token_ids,
+        std::size_t n_tokens,
+        HybridSequenceState& state,
+        bool compute_logits,
+        bool all_token_logits);
 
     DeviceContext& ctx_;
     Qwen35Config cfg_;
@@ -246,6 +287,8 @@ private:
     TensorView output_hc_norm_;
     TensorView output_hc_down_;
     TensorView output_hc_up_;
+    // Gemma 4 global proportional RoPE inverse frequency divisors ([head_dim/2] F32)
+    TensorView rope_freqs_;
     PleSidecarTable ple_sidecar_;
     std::vector<LayerWeights> layers_;
 
@@ -302,7 +345,8 @@ private:
     UsmBuffer qsa_sel_blocks_buf_;  // Device [M, qsa_top_k / qsa_kpool] int32
     UsmBuffer qsa_sel_counts_buf_;  // Device [M] int32
 
-    // FlashDecoding Split-KV scratch
+    // FlashDecoding Split-KV scratch (+ Gemma 4 residual buffer)
+    UsmBuffer gemma_res_buf_;
     static constexpr std::size_t kFlashMaxSplits = 16;
     UsmBuffer flash_p_out_;
     UsmBuffer flash_p_m_;

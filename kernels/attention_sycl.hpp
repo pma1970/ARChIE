@@ -28,7 +28,7 @@ struct FlashDecodeScratch {
 //   out:      [n_tokens, n_q_heads, head_dim] (FP32)
 //   positions:[n_tokens] (each token attends causally to KV positions [0 .. positions[t]])
 //
-// Supports head_dim divisible by 32 up to 256 (covers head_dim=64, 128, 256 for Qwen2/3/3.5/4).
+// Supports head_dim divisible by 32 up to 512 (covers head_dim=64, 128, 256, 512 for Qwen & Gemma4).
 // When n_tokens == 1, kv_len >= 256, and scratch != nullptr, dispatches 2-stage FlashDecoding Split-KV.
 sycl::event attention_gqa_causal_f32(
     sycl::queue& q,
@@ -50,6 +50,8 @@ sycl::event attention_gqa_causal_f32(
     const std::int32_t* qsa_sel_blocks = nullptr,   // optional [n_tokens, qsa_n_top_blocks]
     const std::int32_t* qsa_sel_counts = nullptr,   // optional [n_tokens] (0=dense, >0=sparse)
     std::size_t qsa_n_top_blocks = 0,
-    std::size_t qsa_kpool = 4);
+    std::size_t qsa_kpool = 4,
+    std::size_t sliding_window = 0,                 // >0: attend only to [max(0, pos+1-W), pos]
+    std::size_t kv_ring_size = 0);                  // >0: KV cache indexed by (pos % kv_ring_size)
 
 }  // namespace iearc::kernels

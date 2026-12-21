@@ -2,7 +2,7 @@
 
 **[English](README.md)** | **Italiano**
 
-Un inference engine LLM minimale, modulare e ad alte prestazioni scritto da zero in **C++20 / SYCL (Intel oneAPI)** con server locale HTTP/SSE compatibile OpenAI, progettato specificamente per **GPU integrate Intel Arc (architettura Xe2 / Panther Lake)** con memoria unificata, ottimizzato per i modelli **Qwen 3.5** e **Qwen 4 (`qwen4exp`)** e per l'integrazione con **OpenCode** e **Pi Coding Agent**.
+Un inference engine LLM minimale, modulare e ad alte prestazioni scritto da zero in **C++20 / SYCL (Intel oneAPI)** con server locale HTTP/SSE compatibile OpenAI, progettato specificamente per **GPU integrate Intel Arc (architettura Xe2 / Panther Lake)** con memoria unificata, ottimizzato per i modelli **Qwen 3.5**, **Qwen 4 (`qwen4exp`)** e **Gemma 4 (`gemma4`)** e per l'integrazione con **OpenCode** e **Pi Coding Agent**.
 
 ---
 
@@ -12,7 +12,12 @@ Un inference engine LLM minimale, modulare e ad alte prestazioni scritto da zero
   - GEMM di prefill con accelerazione hardware **XMX / DPAS (`joint_matrix`)** (`Q4_ARC_G32`, `Q4_ARC_G128`, `Q8_ARC_G32`).
   - GEMV di decode **SIMD16** coalesced (`Q4_ARC` + `Q8_ARC_G32` vettorizzato Split-K/multi-riga) + GEMV multi-token (`M = 2..8`) per verifica speculativa leggendo i pesi dalla DRAM una sola volta.
   - Kernel fusi in SLM: `RMSNorm + Q4 GEMV`, `RMSNorm + Dual Gate/Up + SwiGLU`, Shared Expert fuso `Q8_ARC_G32` `Gate/Up + SwiGLU`, `Per-Head RMSNorm + Partial NeoX / 3D IMRoPE + scrittura KV Cache FP16`, **Head-Sharing Split-KV FlashDecoding** (`M = 1`) e **Gated DeltaNet** fuso (stato ricorrente `128×128` nei registri GRF Xe2).
-  - Ogni kernel GPU è validato numericamente rispetto al riferimento CPU FP32 tramite **CTest (`10/10` suite)**.
+  - Ogni kernel GPU è validato numericamente rispetto al riferimento CPU FP32 tramite **CTest (`11/11` suite)**.
+- **Supporto Completo Gemma 4 (`gemma4`, es. `Gemma-4 26B-A4B IT QAT`)**
+  - **Repack lossless Q4_0 → `Q4_ARC_G32` SoA** (`0.0` perdita di quantizzazione, `13.27 GiB` — **100% residente in VRAM GPU** anche a contesto 32K + Prefix Cache = `14.92 GiB`, zero spillover su CPU!).
+  - **Attenzione Eterogenea SWA / Global**: 25 layer Sliding-Window (ring-buffer KV `W=1024`, 8 KV head × 256d) + 5 layer Global (2 KV head × **512d**, `V=K` condiviso pre-norm, NeoX RoPE proporzionale via `rope_freqs`, V-RMSNorm weightless, `scale=1.0`) + **FlashDecoding Split-KV a 512d**.
+  - **Doppio FFN Parallelo GeGLU**: Shared MLP denso GeGLU + MoE `128×8` GeGLU con `ffn_gate_inp.scale`, `ffn_down_exps.scale`, `layer_output_scale` e logit soft-capping finale (`30.0 * tanh(x / 30.0)`).
+  - **Tokenizer SPM-BPE nativo Gemma 4, Chat Template & Parser Tool-Calling DSL** (`<|channel>thought\n...<channel|>`, `<|tool_call>call:name{k:<|"|>v<|"|>}<tool_call|>`, gestione automatica stop-token `<turn|>` / `<|tool_response>`).
 - **Supporto Completo Qwen 4 (`qwen4exp`) e Qwen 3.5**
   - **4-stream mHC Hyper-Connections** (`hc=4, low_rank=256`).
   - **Sidecar PLE / Engram a 0 B VRAM** (`model/ple_sidecar.*`): lettura `mmap` Win32 + prefetch parallelo NVMe `PrefetchVirtualMemory()` sulla tabella `IQ4_NL` da `10.7 GiB` senza occupare memoria GPU.
@@ -44,6 +49,7 @@ Un inference engine LLM minimale, modulare e ad alte prestazioni scritto da zero
 | `Qwen4-35B-A3B` (`qwen4exp` + PLE + QSA) | `q4_g128` | 151.3 tok/s | **33.14 tok/s** | **46.30 tok/s** | 15.56 GiB |
 | `Qwen4-35B-A3B` (`qwen4exp` + PLE + QSA) | **`q4_g128_hq`** (`Q8_ARC_G32` sensibili, CLI 4K) | 136.8 tok/s | **23.43 tok/s** | **35.40 tok/s** (`108.3 GB/s`) | 15.72–15.97 GiB |
 | `Qwen4-35B-A3B` (`iearc_server` 16K + PLE + Vision) | **`q4_g128_hq`** (`Q8_ARC_G32` sensibili) | — | **22.12 tok/s** | **28.46 tok/s** (codice cached) | < 15.9 GiB |
+| `Gemma-4 26B-A4B IT QAT` (`gemma4` SWA+Global 32K) | **`Q4_ARC_G32`** (`Q4_0` lossless, 100% GPU) | 91.4 tok/s | **23.45 tok/s** | **25.21 tok/s** (`55.2 GB/s`) | 13.56 GiB (4K) / 14.92 GiB (32K+PC) |
 
 ---
 
@@ -58,8 +64,8 @@ runtime/     HybridSequenceState (KV + DeltaNet + PLE + QSA), PrefixStateCache, 
 server/      Server HTTP/SSE OpenAI leggero (WinSock), template ChatML/tool Qwen 3.5/4, parser incrementale stream
 cli/         iearc_cli (benchmark/CLI + --image), iearc_server (server API OpenAI), sycl_device_check
 tools/       Packer offline GGUF -> .q4arc (gguf_to_q4arc.py, iq_tables.py)
-tests/       10 suite CTest di verifica numerica GPU vs CPU FP32
-scripts/     Script di avvio rapido 1-click su Windows
+tests/       11 suite CTest di verifica numerica GPU vs CPU FP32
+scripts/     Launcher interattivo (start_iearc_server.bat) + script 1-click Windows
 ```
 
 ---
@@ -84,7 +90,7 @@ call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\v
 call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
 ```
 
-### 1. Build Release e Test Unitari (CTest 10/10)
+### 1. Build Release e Test Unitari (CTest 11/11)
 ```bat
 cmake --preset windows-sycl-release
 cmake --build --preset windows-sycl-release
@@ -114,6 +120,14 @@ uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
 ```
 *(Lo split `00002-of-00002.gguf` viene montato direttamente a runtime via `--ple-gguf` a 0 B VRAM, senza doverlo convertire!)*
 
+### Gemma-4 26B-A4B IT QAT (`UD-Q4_K_XL` — Lossless `Q4_0 -> Q4_ARC_G32`)
+```bat
+uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
+  --input percorso\a\gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf ^
+  --output models\gemma4-26b-a4b.q4arc ^
+  --mode q4_g32
+```
+
 ### Qwen3.5-35B-A3B oppure Qwen3.5-9B
 ```bat
 uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
@@ -126,11 +140,11 @@ uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
 
 ## Avvio del Server e della CLI
 
-### Avvio Rapido Server OpenAI (1-Click)
+### Avvio Rapido Server OpenAI (Selettore Interattivo o 1-Click)
 ```bat
-scripts\start_qwen4_server.bat
+scripts\start_iearc_server.bat
 ```
-Oppure manualmente:
+Oppure gli script diretti (`scripts\start_gemma4_server.bat`, `scripts\start_qwen4_server.bat`, `scripts\start_qwen4_fable5_server.bat`):
 ```bat
 build\windows-sycl-release-aot\iearc_server.exe ^
   --model models\qwen4-35b-a3b.q4arc ^

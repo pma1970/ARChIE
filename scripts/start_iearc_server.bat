@@ -44,11 +44,17 @@ for %%F in ("%MODELS_DIR%\*.q4arc") do (
     echo %%~nF | findstr /I "qwen4" >nul && set "IS_Q4=1"
     set "M_IS_Q4_!COUNT!=!IS_Q4!"
 
+    set "IS_G4=0"
+    echo %%~nF | findstr /I "gemma4" >nul && set "IS_G4=1"
+
     set "TAG="
     if "!IS_Q4!"=="1" (
         set "DEF_S=32768"
         if exist "%PLE_GGUF%" set "TAG=!TAG! +PLE"
         if exist "%MMPROJ_GGUF%" set "TAG=!TAG! +Vision"
+    ) else if "!IS_G4!"=="1" (
+        set "DEF_S=32768"
+        set "TAG= +Gemma4-SWA"
     ) else (
         set "DEF_S=16384"
     )

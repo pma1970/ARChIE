@@ -557,7 +557,7 @@ def _should_quantize_tensor(name: str, shape: list[int], group_size: int) -> boo
         return False
     if shape[-1] % group_size != 0:
         return False
-    # Keep norms, conv1d, SSM small vectors, and MoE router gates in F32
+    # Keep norms, conv1d, SSM small vectors, scales, rope_freqs, and MoE router gates in F32
     keep_f32_substrings = (
         "norm",
         "conv1d",
@@ -565,6 +565,8 @@ def _should_quantize_tensor(name: str, shape: list[int], group_size: int) -> boo
         "ssm_dt",
         "ssm_beta_alpha",
         "ffn_gate_inp",
+        "scale",
+        "rope_freqs",
     )
     if any(sub in name for sub in keep_f32_substrings):
         return False
@@ -667,13 +669,15 @@ def convert_gguf_to_q4arc(
         if mode == "fp16":
             flags |= FLAG_FP16_VERIFY
 
-        pending_entries: list[tuple[int, str, int, list[int], int, int, int]] = []
+        pending_entries: list[tuple[int, str, int, list[int], int, int, int, int]] = []
         tok_payload: bytes | None = None
         if include_tokenizer and tok_tokens is not None:
             tok_obj = {
                 "model": meta.get("tokenizer.ggml.model", "gpt2"),
                 "pre": meta.get("tokenizer.ggml.pre", ""),
+                "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"),
                 "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+                "eot_token_id": meta.get("tokenizer.ggml.eot_token_id"),
                 "padding_token_id": meta.get("tokenizer.ggml.padding_token_id"),
                 "add_bos_token": meta.get("tokenizer.ggml.add_bos_token", False),
                 "tokens": tok_tokens,
@@ -683,8 +687,24 @@ def convert_gguf_to_q4arc(
             tok_payload = json.dumps(tok_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             flags |= FLAG_HAS_TOKENIZER
 
-        out_specs: list[tuple[str, int, list[int], int]] = []
+        # Expand merged 3D `ffn_gate_up_exps.weight` ([E, 2*I, K]) into separate `ffn_gate_exps.weight`
+        # and `ffn_up_exps.weight` ([E, I, K]) for direct compatibility with fused MoE SYCL kernels.
+        expanded_infos: list[tuple[int, str, list[int], int, int, int, int]] = []
         for split_idx, name, shape, ttype, abs_off in selected_infos:
+            full_numel = 1
+            for d in shape:
+                full_numel *= d
+            full_gguf_nbytes = _ggml_tensor_nbytes(ttype, full_numel)
+            if name.endswith(".ffn_gate_up_exps.weight") and len(shape) == 3 and (shape[1] % 2 == 0):
+                half_shape = [shape[0], shape[1] // 2, shape[2]]
+                base = name[: -len(".ffn_gate_up_exps.weight")]
+                expanded_infos.append((split_idx, base + ".ffn_gate_exps.weight", half_shape, ttype, abs_off, full_gguf_nbytes, 1))
+                expanded_infos.append((split_idx, base + ".ffn_up_exps.weight", half_shape, ttype, abs_off, full_gguf_nbytes, 2))
+            else:
+                expanded_infos.append((split_idx, name, shape, ttype, abs_off, full_gguf_nbytes, 0))
+
+        out_specs: list[tuple[str, int, list[int], int]] = []
+        for split_idx, name, shape, ttype, abs_off, gguf_nbytes, split_half in expanded_infos:
             numel = 1
             for d in shape:
                 numel *= d
@@ -715,8 +735,7 @@ def convert_gguf_to_q4arc(
                 out_dt = DTYPE_F32
                 out_nbytes = numel * 4
 
-            gguf_nbytes = _ggml_tensor_nbytes(ttype, numel)
-            pending_entries.append((split_idx, name, out_dt, shape, ttype, abs_off, gguf_nbytes))
+            pending_entries.append((split_idx, name, out_dt, shape, ttype, abs_off, gguf_nbytes, split_half))
             out_specs.append((name, out_dt, shape, out_nbytes))
 
         if tok_payload is not None:
@@ -771,25 +790,46 @@ def convert_gguf_to_q4arc(
             out_f.write(entries_blob)
             out_f.write(b"\x00" * (data_offset - out_f.tell()))
 
-            for idx, (split_idx, name, out_dt, shape, ttype, abs_off, gguf_nbytes) in enumerate(pending_entries):
+            for idx, (split_idx, name, out_dt, shape, ttype, abs_off, gguf_nbytes, split_half) in enumerate(pending_entries):
                 numel = 1
                 for d in shape:
                     numel *= d
                 src_f = files[split_idx]
                 src_f.seek(abs_off)
                 raw = src_f.read(gguf_nbytes)
-                arr_f32 = _decode_ggml_to_f32_numpy(raw, ttype, numel)
 
-                if out_dt == DTYPE_Q4_ARC_G32:
-                    payload = quantize_q4_arc_numpy(arr_f32, 32)
-                elif out_dt == DTYPE_Q4_ARC_G128:
-                    payload = quantize_q4_arc_numpy(arr_f32, 128)
-                elif out_dt == DTYPE_Q8_ARC_G32:
-                    payload = quantize_q8_arc_numpy(arr_f32, 32)
-                elif out_dt == DTYPE_F16:
-                    payload = arr_f32.astype(np.float16).tobytes()
+                # Lossless bit-exact fast path: GGML Q4_0 -> Q4_ARC_G32 (identical block-32 symmetric INT4 + FP16 scale!)
+                if ttype == GGML_TYPE_Q4_0 and out_dt == DTYPE_Q4_ARC_G32:
+                    blk_dt = np.dtype([("d", "<u2"), ("qs", "u1", (16,))])
+                    if split_half in (1, 2):
+                        E, I, K = shape
+                        blocks = np.frombuffer(raw, dtype=blk_dt, count=E * 2 * I * (K // 32)).reshape(E, 2 * I, K // 32)
+                        blocks = blocks[:, :I, :] if split_half == 1 else blocks[:, I:, :]
+                    else:
+                        blocks = np.frombuffer(raw, dtype=blk_dt, count=numel // 32)
+                    qs_bytes = np.ascontiguousarray(blocks["qs"]).tobytes()
+                    sc_bytes = np.ascontiguousarray(blocks["d"]).tobytes()
+                    qs_pad = align_up(len(qs_bytes), ALIGNMENT) - len(qs_bytes)
+                    sc_pad = align_up(len(sc_bytes), ALIGNMENT) - len(sc_bytes)
+                    payload = qs_bytes + (b"\x00" * qs_pad) + sc_bytes + (b"\x00" * sc_pad)
                 else:
-                    payload = arr_f32.astype(np.float32).tobytes()
+                    if split_half in (1, 2):
+                        E, I, K = shape
+                        arr_full = _decode_ggml_to_f32_numpy(raw, ttype, E * 2 * I * K).reshape(E, 2 * I, K)
+                        arr_f32 = np.ascontiguousarray(arr_full[:, :I, :] if split_half == 1 else arr_full[:, I:, :]).reshape(-1)
+                    else:
+                        arr_f32 = _decode_ggml_to_f32_numpy(raw, ttype, numel)
+
+                    if out_dt == DTYPE_Q4_ARC_G32:
+                        payload = quantize_q4_arc_numpy(arr_f32, 32)
+                    elif out_dt == DTYPE_Q4_ARC_G128:
+                        payload = quantize_q4_arc_numpy(arr_f32, 128)
+                    elif out_dt == DTYPE_Q8_ARC_G32:
+                        payload = quantize_q8_arc_numpy(arr_f32, 32)
+                    elif out_dt == DTYPE_F16:
+                        payload = arr_f32.astype(np.float16).tobytes()
+                    else:
+                        payload = arr_f32.astype(np.float32).tobytes()
 
                 out_f.write(payload)
                 pad = align_up(len(payload), ALIGNMENT) - len(payload)

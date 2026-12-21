@@ -189,4 +189,10 @@ if(IEARC_BUILD_TESTS)
     )
     target_link_libraries(test_vision PRIVATE iearc_vision)
     add_test(NAME test_vision COMMAND test_vision)
+
+    add_executable(test_gemma4_kernels
+        tests/test_gemma4_kernels.cpp
+    )
+    target_link_libraries(test_gemma4_kernels PRIVATE iearc_model)
+    add_test(NAME test_gemma4_kernels COMMAND test_gemma4_kernels)
 endif()

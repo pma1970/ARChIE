@@ -189,8 +189,10 @@ int main(int argc, char** argv) {
 
         const std::string prompt_str = raw_prompt
             ? effective_user
-            : iearc::BpeTokenizer::format_qwen_chat(
-                  system_prompt, effective_user, enable_thinking, model.config().is_qwen4());
+            : (model.config().is_gemma4()
+                   ? iearc::BpeTokenizer::format_gemma4_chat(system_prompt, effective_user, enable_thinking)
+                   : iearc::BpeTokenizer::format_qwen_chat(
+                         system_prompt, effective_user, enable_thinking, model.config().is_qwen4()));
         std::vector<std::int32_t> prompt_tokens = tokenizer.encode(prompt_str, /*parse_special=*/true);
 
         if (has_vision) {

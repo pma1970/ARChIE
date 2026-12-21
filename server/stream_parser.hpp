@@ -25,14 +25,14 @@ struct StreamEvent {
     ParsedToolCall tool_call;  // Used for ToolCall
 };
 
-// Incremental token-by-token streaming parser for Qwen 3.5 / Qwen 4 outputs:
-//   - Separates <think>...</think> into ReasoningDelta
-//   - Separates <tool_call>...</tool_call> (both Qwen3.5 XML and JSON formats) into ToolCall
+// Incremental token-by-token streaming parser for Qwen 3.5 / Qwen 4 & Gemma 4 outputs:
+//   - Qwen:   <think>...</think> -> ReasoningDelta, <tool_call>...</tool_call> (XML/JSON) -> ToolCall
+//   - Gemma4: <|channel>thought\n...<channel|> -> ReasoningDelta, <|tool_call>call:name{...}<tool_call|> -> ToolCall
 //   - Emits remaining text as ContentDelta with zero leaked partial tags
 //   - Preserves valid C++/HTML angle brackets (e.g. `#include <vector>`) safely
 class QwenStreamParser {
 public:
-    explicit QwenStreamParser(bool starts_in_thinking = false);
+    explicit QwenStreamParser(bool starts_in_thinking = false, bool is_gemma4 = false);
 
     // Feed newly decoded text piece and append zero or more complete StreamEvents.
     void feed(std::string_view chunk, std::vector<StreamEvent>& out_events);
@@ -40,7 +40,7 @@ public:
     // Flush any buffered trailing bytes at end-of-generation.
     void finish(std::vector<StreamEvent>& out_events);
 
-    // Parse the inner body of a <tool_call>...</tool_call> block (XML or JSON).
+    // Parse the inner body of a tool call block (Gemma 4 DSL, Qwen 3.5 XML, or JSON).
     static bool parse_tool_call_body(std::string_view body, ParsedToolCall& out, int call_index);
 
 private:
@@ -54,8 +54,14 @@ private:
     static std::string_view trim(std::string_view s);
 
     State state_;
+    bool is_gemma4_ = false;
+    std::string_view think_open_;
+    std::string_view think_close_;
+    std::string_view tool_open_;
+    std::string_view tool_close_;
     std::string buf_;
     std::string tool_buf_;
+    bool strip_leading_nl_in_think_ = false;
     bool strip_leading_ws_after_think_ = false;
     int next_tool_index_ = 0;
 };

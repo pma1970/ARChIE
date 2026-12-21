@@ -24,7 +24,7 @@ inline float unpack_and_dot8_moe(std::uint32_t packed, sycl::float4 x_lo, sycl::
            (w_hi0 * x_hi.x() + w_hi1 * x_hi.y() + w_hi2 * x_hi.z() + w_hi3 * x_hi.w());
 }
 
-template <std::uint32_t GroupSize>
+template <std::uint32_t GroupSize, bool UseGeGLU>
 sycl::event launch_moe_gate_up_swiglu(
     sycl::queue& q,
     const float* x_norm,
@@ -132,8 +132,16 @@ sycl::event launch_moe_gate_up_swiglu(
                 const float sum_g = sycl::reduce_over_group(sg, acc_g, sycl::plus<float>());
                 const float sum_u = sycl::reduce_over_group(sg, acc_u, sycl::plus<float>());
                 if (lane == 0) {
-                    const float silu_g = sum_g / (1.0f + sycl::exp(-sum_g));
-                    out_mid[mk * moe_inter + row] = silu_g * sum_u;
+                    if constexpr (UseGeGLU) {
+                        // Exact gelu_pytorch_tanh (Gemma 4): 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3)))
+                        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                        const float inner = kSqrt2OverPi * (sum_g + 0.044715f * sum_g * sum_g * sum_g);
+                        const float gelu_g = 0.5f * sum_g * (1.0f + sycl::tanh(inner));
+                        out_mid[mk * moe_inter + row] = gelu_g * sum_u;
+                    } else {
+                        const float silu_g = sum_g / (1.0f + sycl::exp(-sum_g));
+                        out_mid[mk * moe_inter + row] = silu_g * sum_u;
+                    }
                 }
             });
     });
@@ -259,7 +267,8 @@ sycl::event moe_router_topk_f32(
     std::size_t n_experts,
     std::size_t top_k,
     bool norm_topk_prob,
-    float* router_logits_scratch) {
+    float* router_logits_scratch,
+    const float* per_expert_scale) {
     if (M == 0 || n_experts == 0 || top_k == 0) return sycl::event{};
     if (n_experts > 512) {
         throw std::invalid_argument("moe_router_topk_f32 supports n_experts <= 512.");
@@ -321,6 +330,12 @@ sycl::event moe_router_topk_f32(
                             const float inv_w = 1.0f / w_sum;
                             for (std::size_t k = 0; k < top_k; ++k) {
                                 topk_weights[m * top_k + k] *= inv_w;
+                            }
+                        }
+                        if (per_expert_scale != nullptr) {
+                            for (std::size_t k = 0; k < top_k; ++k) {
+                                const std::int32_t eid = topk_ids[m * top_k + k];
+                                topk_weights[m * top_k + k] *= per_expert_scale[eid];
                             }
                         }
                     }
@@ -401,6 +416,12 @@ sycl::event moe_router_topk_f32(
                             topk_weights[m * top_k + k] *= inv_w;
                         }
                     }
+                    if (per_expert_scale != nullptr) {
+                        for (std::size_t k = 0; k < top_k; ++k) {
+                            const std::int32_t eid = topk_ids[m * top_k + k];
+                            topk_weights[m * top_k + k] *= per_expert_scale[eid];
+                        }
+                    }
                 }
             });
     });
@@ -416,20 +437,31 @@ sycl::event moe_gate_up_swiglu_q4_arc_f32(
     std::size_t M,
     std::size_t top_k,
     std::size_t moe_inter,
-    std::size_t hidden_size) {
+    std::size_t hidden_size,
+    bool use_geglu) {
     if (!is_q4_dtype(W_gate_exps.dtype) || W_gate_exps.dtype != W_up_exps.dtype) {
         throw std::invalid_argument("moe_gate_up_swiglu_q4_arc_f32 requires matching Q4_ARC dtypes.");
     }
     if (W_gate_exps.dtype == DType::Q4_ARC_G32) {
-        return launch_moe_gate_up_swiglu<32>(
-            q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-            W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
-            M, top_k, moe_inter, hidden_size);
+        return use_geglu
+            ? launch_moe_gate_up_swiglu<32, true>(
+                  q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+                  W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
+                  M, top_k, moe_inter, hidden_size)
+            : launch_moe_gate_up_swiglu<32, false>(
+                  q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+                  W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
+                  M, top_k, moe_inter, hidden_size);
     }
-    return launch_moe_gate_up_swiglu<128>(
-        q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-        W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
-        M, top_k, moe_inter, hidden_size);
+    return use_geglu
+        ? launch_moe_gate_up_swiglu<128, true>(
+              q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+              W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
+              M, top_k, moe_inter, hidden_size)
+        : launch_moe_gate_up_swiglu<128, false>(
+              q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+              W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
+              M, top_k, moe_inter, hidden_size);
 }
 
 sycl::event moe_down_accumulate_q4_arc_f32(

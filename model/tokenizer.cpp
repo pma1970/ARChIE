@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <limits>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 
@@ -171,12 +173,22 @@ BpeTokenizer BpeTokenizer::from_json(std::string_view tokenizer_json) {
     tok.init_byte_maps();
 
     const json::Value root = json::parse(tokenizer_json);
-    if (const auto* eos = root.find("eos_token_id")) {
-        if (eos->is_number()) tok.eos_token_id_ = static_cast<std::int32_t>(eos->as_int());
+    if (const auto* mdl = root.find("model"); mdl && mdl->is_string()) {
+        tok.is_gemma4_ = (mdl->as_string() == "gemma4");
     }
-    if (const auto* pad = root.find("padding_token_id")) {
-        if (pad->is_number()) tok.pad_token_id_ = static_cast<std::int32_t>(pad->as_int());
+    if (const auto* bos = root.find("bos_token_id"); bos && bos->is_number()) {
+        tok.bos_token_id_ = static_cast<std::int32_t>(bos->as_int());
     }
+    if (const auto* eos = root.find("eos_token_id"); eos && eos->is_number()) {
+        tok.eos_token_id_ = static_cast<std::int32_t>(eos->as_int());
+    }
+    if (const auto* eot = root.find("eot_token_id"); eot && eot->is_number()) {
+        tok.eot_token_id_ = static_cast<std::int32_t>(eot->as_int());
+    }
+    if (const auto* pad = root.find("padding_token_id"); pad && pad->is_number()) {
+        tok.pad_token_id_ = static_cast<std::int32_t>(pad->as_int());
+    }
+    std::fill_n(tok.byte_token_ids_, 256, -1);
 
     const auto* tokens_v = root.find("tokens");
     if (!tokens_v || !tokens_v->is_array()) {
@@ -212,6 +224,25 @@ BpeTokenizer BpeTokenizer::from_json(std::string_view tokenizer_json) {
     if (auto it = tok.token_to_id_.find("<|im_end|>"); it != tok.token_to_id_.end()) {
         tok.im_end_token_id_ = it->second;
     }
+    if (tok.is_gemma4_) {
+        if (tok.eot_token_id_ < 0) {
+            if (auto it = tok.token_to_id_.find("<turn|>"); it != tok.token_to_id_.end()) {
+                tok.eot_token_id_ = it->second;
+            }
+        }
+        // In Gemma 4 native tool calling, the model emits `<|tool_response>` right after
+        // `<|tool_call>...<tool_call|>` to hand off control to the harness (stop generation!).
+        if (auto it = tok.token_to_id_.find("<|tool_response>"); it != tok.token_to_id_.end()) {
+            tok.tool_response_token_id_ = it->second;
+        }
+        char hex_buf[8];
+        for (int b = 0; b < 256; ++b) {
+            std::snprintf(hex_buf, sizeof(hex_buf), "<0x%02X>", b);
+            if (auto it = tok.token_to_id_.find(hex_buf); it != tok.token_to_id_.end()) {
+                tok.byte_token_ids_[b] = it->second;
+            }
+        }
+    }
 
     if (const auto* merges_v = root.find("merges"); merges_v && merges_v->is_array()) {
         const auto& merges_arr = merges_v->as_array();
@@ -222,16 +253,21 @@ BpeTokenizer BpeTokenizer::from_json(std::string_view tokenizer_json) {
     }
 
     std::ostringstream oss;
-    oss << "Loaded GPT-2 BPE tokenizer (" << tok.id_to_token_.size() << " tokens, "
+    oss << "Loaded " << (tok.is_gemma4_ ? "Gemma4 SPM-BPE" : "GPT-2 BPE") << " tokenizer ("
+        << tok.id_to_token_.size() << " tokens, "
         << tok.merge_ranks_.size() << " merges, " << tok.special_tokens_.size()
-        << " special tokens, eos=" << tok.eos_token_id_ << ") in "
-        << static_cast<int>(timer.elapsed_ms()) << " ms";
+        << " special tokens, eos=" << tok.eos_token_id_
+        << (tok.eot_token_id_ >= 0 ? (", eot=" + std::to_string(tok.eot_token_id_)) : "")
+        << ") in " << static_cast<int>(timer.elapsed_ms()) << " ms";
     log_msg(LogLevel::Info, "tokenizer", oss.str());
     return tok;
 }
 
 bool BpeTokenizer::is_eos(std::int32_t id) const noexcept {
-    return id == eos_token_id_ || (im_end_token_id_ >= 0 && id == im_end_token_id_);
+    return id == eos_token_id_ ||
+           (im_end_token_id_ >= 0 && id == im_end_token_id_) ||
+           (eot_token_id_ >= 0 && id == eot_token_id_) ||
+           (tool_response_token_id_ >= 0 && id == tool_response_token_id_);
 }
 
 std::string BpeTokenizer::bytes_to_bpe_str(std::string_view raw_bytes) const {
@@ -319,13 +355,178 @@ void BpeTokenizer::encode_bpe_piece(std::string_view raw_utf8, std::vector<std::
     }
 }
 
+void BpeTokenizer::encode_gemma4_piece(std::string_view piece_spm, std::vector<std::int32_t>& out) const {
+    if (piece_spm.empty()) return;
+
+    // Fast path: whole piece already in vocab
+    if (auto it = token_to_id_.find(std::string(piece_spm)); it != token_to_id_.end()) {
+        out.push_back(it->second);
+        return;
+    }
+
+    // Split UTF-8 piece into initial codepoint symbols in a doubly-linked list for O(N log N) BPE
+    std::vector<std::string> syms;
+    syms.reserve(piece_spm.size());
+    for (std::size_t i = 0; i < piece_spm.size();) {
+        const std::size_t len = std::min(utf8_char_len(static_cast<unsigned char>(piece_spm[i])), piece_spm.size() - i);
+        syms.emplace_back(piece_spm.substr(i, len));
+        i += len;
+    }
+
+    const std::size_t n = syms.size();
+    if (n > 1) {
+        constexpr std::size_t kNpos = static_cast<std::size_t>(-1);
+        std::vector<std::size_t> prev(n, kNpos), next(n, kNpos);
+        std::vector<std::uint32_t> ver(n, 0);
+        std::vector<std::uint8_t> alive(n, 1);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (i > 0) prev[i] = i - 1;
+            if (i + 1 < n) next[i] = i + 1;
+        }
+
+        struct Cand {
+            std::int32_t rank;
+            std::size_t left;
+            std::uint32_t left_ver;
+            std::size_t right;
+            std::uint32_t right_ver;
+            bool operator>(const Cand& o) const noexcept {
+                if (rank != o.rank) return rank > o.rank;
+                return left > o.left;
+            }
+        };
+        std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+        std::string pair_key;
+
+        auto try_push = [&](std::size_t l) {
+            if (l == kNpos || !alive[l]) return;
+            const std::size_t r = next[l];
+            if (r == kNpos || !alive[r]) return;
+            pair_key.clear();
+            pair_key.append(syms[l]);
+            pair_key.push_back(' ');
+            pair_key.append(syms[r]);
+            if (auto it = merge_ranks_.find(pair_key); it != merge_ranks_.end()) {
+                pq.push(Cand{it->second, l, ver[l], r, ver[r]});
+            }
+        };
+
+        for (std::size_t i = 0; i + 1 < n; ++i) {
+            try_push(i);
+        }
+
+        while (!pq.empty()) {
+            const Cand c = pq.top();
+            pq.pop();
+            if (!alive[c.left] || !alive[c.right] ||
+                ver[c.left] != c.left_ver || ver[c.right] != c.right_ver ||
+                next[c.left] != c.right) {
+                continue;
+            }
+            syms[c.left].append(syms[c.right]);
+            ++ver[c.left];
+            alive[c.right] = 0;
+            const std::size_t rr = next[c.right];
+            next[c.left] = rr;
+            if (rr != kNpos) prev[rr] = c.left;
+
+            try_push(prev[c.left]);
+            try_push(c.left);
+        }
+
+        for (std::size_t idx = 0; idx != kNpos; idx = next[idx]) {
+            const auto& sym = syms[idx];
+            if (auto it = token_to_id_.find(sym); it != token_to_id_.end()) {
+                out.push_back(it->second);
+            } else {
+                for (unsigned char b : sym) {
+                    if (byte_token_ids_[b] >= 0) out.push_back(byte_token_ids_[b]);
+                }
+            }
+        }
+        return;
+    }
+
+    // Single codepoint fallback
+    if (auto it = token_to_id_.find(syms[0]); it != token_to_id_.end()) {
+        out.push_back(it->second);
+    } else {
+        for (unsigned char b : syms[0]) {
+            if (byte_token_ids_[b] >= 0) out.push_back(byte_token_ids_[b]);
+        }
+    }
+}
+
+void BpeTokenizer::encode_gemma4_span(std::string_view raw_utf8, std::vector<std::int32_t>& out) const {
+    // In Gemma 4 SPM-BPE, no merge ever crosses '\n' and non-'\n', and ASCII space ' ' maps to '▁' (U+2581).
+    std::string spm_buf;
+    std::size_t i = 0;
+    const std::size_t n = raw_utf8.size();
+    while (i < n) {
+        if (raw_utf8[i] == '\n') {
+            const std::size_t start = i;
+            while (i < n && raw_utf8[i] == '\n') ++i;
+            encode_gemma4_piece(raw_utf8.substr(start, i - start), out);
+        } else {
+            spm_buf.clear();
+            while (i < n && raw_utf8[i] != '\n') {
+                if (raw_utf8[i] == ' ') {
+                    spm_buf.append("\xe2\x96\x81");
+                } else {
+                    spm_buf.push_back(raw_utf8[i]);
+                }
+                ++i;
+            }
+            encode_gemma4_piece(spm_buf, out);
+        }
+    }
+}
+
+std::string BpeTokenizer::decode_gemma4_piece(std::string_view tok_str, std::int32_t tok_type) const {
+    // GGUF token_type == 6 -> BYTE token "<0xXX>"
+    if (tok_type == 6 && tok_str.size() == 6 && tok_str[0] == '<' && tok_str[1] == '0' &&
+        tok_str[2] == 'x' && tok_str[5] == '>') {
+        auto hex_val = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            return -1;
+        };
+        const int hi = hex_val(tok_str[3]);
+        const int lo = hex_val(tok_str[4]);
+        if (hi >= 0 && lo >= 0) {
+            return std::string(1, static_cast<char>((hi << 4) | lo));
+        }
+    }
+    // Replace U+2581 ('▁' = \xe2\x96\x81) with ASCII space ' '
+    std::string out;
+    out.reserve(tok_str.size());
+    for (std::size_t i = 0; i < tok_str.size();) {
+        if (i + 2 < tok_str.size() &&
+            static_cast<unsigned char>(tok_str[i]) == 0xE2u &&
+            static_cast<unsigned char>(tok_str[i + 1]) == 0x96u &&
+            static_cast<unsigned char>(tok_str[i + 2]) == 0x81u) {
+            out.push_back(' ');
+            i += 3;
+        } else {
+            out.push_back(tok_str[i]);
+            ++i;
+        }
+    }
+    return out;
+}
+
 std::vector<std::int32_t> BpeTokenizer::encode(std::string_view text, bool parse_special) const {
     std::vector<std::int32_t> out;
     if (text.empty()) return out;
 
     auto encode_plain = [&](std::string_view span) {
-        for (const auto piece : pretokenize_qwen(span)) {
-            encode_bpe_piece(piece, out);
+        if (is_gemma4_) {
+            encode_gemma4_span(span, out);
+        } else {
+            for (const auto piece : pretokenize_qwen(span)) {
+                encode_bpe_piece(piece, out);
+            }
         }
     };
 
@@ -371,9 +572,13 @@ std::string BpeTokenizer::decode_token(std::int32_t id, bool skip_special) const
         return "";
     }
     const std::size_t idx = static_cast<std::size_t>(id);
-    const bool is_special = (idx < token_types_.size() && (token_types_[idx] == 3 || token_types_[idx] == 4));
+    const std::int32_t tt = (idx < token_types_.size()) ? token_types_[idx] : 1;
+    const bool is_special = (tt == 3 || tt == 4);
     if (is_special) {
         return skip_special ? "" : id_to_token_[idx];
+    }
+    if (is_gemma4_) {
+        return decode_gemma4_piece(id_to_token_[idx], tt);
     }
     return bpe_str_to_bytes(id_to_token_[idx]);
 }
@@ -404,6 +609,31 @@ std::string BpeTokenizer::format_qwen_chat(
         s.append(enable_thinking ? "<think>" : "<think></think>");
     } else if (!enable_thinking) {
         s.append("<think>\n\n</think>\n\n");
+    }
+    return s;
+}
+
+std::string BpeTokenizer::format_gemma4_chat(
+    std::string_view system_prompt,
+    std::string_view user_prompt,
+    bool enable_thinking) {
+    std::string s;
+    s.append("<bos>");
+    if (enable_thinking || !system_prompt.empty()) {
+        s.append("<|turn>system\n");
+        if (enable_thinking) {
+            s.append("<|think|>\n");
+        }
+        if (!system_prompt.empty()) {
+            s.append(system_prompt);
+        }
+        s.append("<turn|>\n");
+    }
+    s.append("<|turn>user\n");
+    s.append(user_prompt);
+    s.append("<turn|>\n<|turn>model\n");
+    if (!enable_thinking) {
+        s.append("<|channel>thought\n<channel|>");
     }
     return s;
 }

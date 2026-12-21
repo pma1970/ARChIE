@@ -89,6 +89,42 @@ int main() {
         std::cout << "[PASS] test_stream_parser_json_multi\n";
     }
 
+    // 3. Gemma 4 byte-by-byte streaming: <|channel>thought\n...<channel|> + <|tool_call>call:NAME{...}<tool_call|>
+    {
+        const std::string raw =
+            "<|channel>thought\nI should write the file with braces {}.\n<channel|>"
+            "Sure, calling tool now.\n"
+            "<|tool_call>call:write_file{content:<|\"|>int f() { return 42; }\n<|\"|>,lines:[1,2],meta:{ok:true,tag:<|\"|>v1<|\"|>},path:<|\"|>a.cpp<|\"|>}<tool_call|>"
+            "<|tool_call>call:ping{}<tool_call|>";
+
+        iearc::server::QwenStreamParser parser(/*starts_in_thinking=*/false, /*is_gemma4=*/true);
+        std::vector<iearc::server::StreamEvent> events;
+        for (char c : raw) {
+            parser.feed(std::string_view(&c, 1), events);
+        }
+        parser.finish(events);
+
+        std::string reasoning, content;
+        std::vector<iearc::server::ParsedToolCall> tools;
+        for (const auto& ev : events) {
+            if (ev.kind == iearc::server::StreamEventKind::ReasoningDelta) reasoning += ev.text;
+            else if (ev.kind == iearc::server::StreamEventKind::ContentDelta) content += ev.text;
+            else if (ev.kind == iearc::server::StreamEventKind::ToolCall) tools.push_back(ev.tool_call);
+        }
+
+        REQUIRE(reasoning == "I should write the file with braces {}.\n", "Gemma4 reasoning mismatch: '" + reasoning + "'");
+        REQUIRE(content == "Sure, calling tool now.\n", "Gemma4 content mismatch: '" + content + "'");
+        REQUIRE(tools.size() == 2, "Expected 2 Gemma4 tool calls");
+        REQUIRE(tools[0].name == "write_file", "Gemma4 tool[0] name mismatch");
+        const auto args0 = iearc::json::parse(tools[0].arguments_json);
+        REQUIRE(args0.find("path")->as_string() == "a.cpp", "Gemma4 path arg mismatch");
+        REQUIRE(args0.find("content")->as_string() == "int f() { return 42; }\n", "Gemma4 content arg mismatch");
+        REQUIRE(args0.find("lines")->as_array().size() == 2, "Gemma4 lines array mismatch");
+        REQUIRE(args0.find("meta")->find("ok")->as_bool() == true, "Gemma4 nested bool mismatch");
+        REQUIRE(tools[1].name == "ping" && tools[1].arguments_json == "{}", "Gemma4 empty tool call mismatch");
+        std::cout << "[PASS] test_stream_parser_gemma4_dsl\n";
+    }
+
     std::cout << "ALL PHASE-5 STREAM PARSER TESTS PASSED.\n";
     return 0;
 }

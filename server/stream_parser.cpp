@@ -14,6 +14,174 @@ constexpr std::string_view kThinkClose = "</think>";
 constexpr std::string_view kToolOpen = "<tool_call>";
 constexpr std::string_view kToolClose = "</tool_call>";
 
+constexpr std::string_view kGemmaThinkOpen = "<|channel>thought";
+constexpr std::string_view kGemmaThinkClose = "<channel|>";
+constexpr std::string_view kGemmaToolOpen = "<|tool_call>";
+constexpr std::string_view kGemmaToolClose = "<tool_call|>";
+constexpr std::string_view kGemmaQuote = "<|\"|>";
+
+void skip_ws(std::string_view s, std::size_t& pos) {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) ++pos;
+}
+
+bool parse_gemma_dsl_value(std::string_view s, std::size_t& pos, std::string& out_json);
+
+bool parse_gemma_dsl_object(std::string_view s, std::size_t& pos, std::string& out_json) {
+    skip_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '{') return false;
+    ++pos;
+    out_json.push_back('{');
+    bool first = true;
+    while (true) {
+        skip_ws(s, pos);
+        if (pos >= s.size()) return false;
+        if (s[pos] == '}') {
+            ++pos;
+            out_json.push_back('}');
+            return true;
+        }
+        if (!first) {
+            if (s[pos] != ',') return false;
+            ++pos;
+            skip_ws(s, pos);
+            if (pos < s.size() && s[pos] == '}') {
+                ++pos;
+                out_json.push_back('}');
+                return true;
+            }
+            out_json.push_back(',');
+        }
+        first = false;
+
+        // Parse key: <|"|>key<|"|> OR "key" OR bare identifier up to ':'
+        std::string key;
+        if (s.substr(pos).starts_with(kGemmaQuote)) {
+            pos += kGemmaQuote.size();
+            const std::size_t end_q = s.find(kGemmaQuote, pos);
+            if (end_q == std::string_view::npos) return false;
+            key.assign(s.substr(pos, end_q - pos));
+            pos = end_q + kGemmaQuote.size();
+        } else if (s[pos] == '"') {
+            ++pos;
+            while (pos < s.size() && s[pos] != '"') {
+                if (s[pos] == '\\' && pos + 1 < s.size()) {
+                    ++pos;
+                }
+                key.push_back(s[pos++]);
+            }
+            if (pos >= s.size() || s[pos] != '"') return false;
+            ++pos;
+        } else {
+            const std::size_t kstart = pos;
+            while (pos < s.size() && s[pos] != ':' && s[pos] != '}' && s[pos] != ',') ++pos;
+            std::size_t kend = pos;
+            while (kend > kstart && (s[kend - 1] == ' ' || s[kend - 1] == '\t')) --kend;
+            key.assign(s.substr(kstart, kend - kstart));
+        }
+        skip_ws(s, pos);
+        if (pos >= s.size() || s[pos] != ':') return false;
+        ++pos;
+
+        out_json.append(json::escape_string(key));
+        out_json.push_back(':');
+        if (!parse_gemma_dsl_value(s, pos, out_json)) return false;
+    }
+}
+
+bool parse_gemma_dsl_value(std::string_view s, std::size_t& pos, std::string& out_json) {
+    skip_ws(s, pos);
+    if (pos >= s.size()) return false;
+
+    // Gemma native string delimiter: <|"|>...<|"|>
+    if (s.substr(pos).starts_with(kGemmaQuote)) {
+        pos += kGemmaQuote.size();
+        const std::size_t end_q = s.find(kGemmaQuote, pos);
+        if (end_q == std::string_view::npos) return false;
+        out_json.append(json::escape_string(s.substr(pos, end_q - pos)));
+        pos = end_q + kGemmaQuote.size();
+        return true;
+    }
+    // Standard JSON string fallback
+    if (s[pos] == '"') {
+        const std::size_t start = pos++;
+        while (pos < s.size()) {
+            if (s[pos] == '\\' && pos + 1 < s.size()) {
+                pos += 2;
+                continue;
+            }
+            if (s[pos] == '"') {
+                ++pos;
+                out_json.append(s.substr(start, pos - start));
+                return true;
+            }
+            ++pos;
+        }
+        return false;
+    }
+    // Nested object
+    if (s[pos] == '{') {
+        return parse_gemma_dsl_object(s, pos, out_json);
+    }
+    // Array
+    if (s[pos] == '[') {
+        ++pos;
+        out_json.push_back('[');
+        bool first = true;
+        while (true) {
+            skip_ws(s, pos);
+            if (pos >= s.size()) return false;
+            if (s[pos] == ']') {
+                ++pos;
+                out_json.push_back(']');
+                return true;
+            }
+            if (!first) {
+                if (s[pos] != ',') return false;
+                ++pos;
+                out_json.push_back(',');
+            }
+            first = false;
+            if (!parse_gemma_dsl_value(s, pos, out_json)) return false;
+        }
+    }
+    // Booleans / null
+    if (s.substr(pos).starts_with("true")) {
+        out_json.append("true");
+        pos += 4;
+        return true;
+    }
+    if (s.substr(pos).starts_with("false")) {
+        out_json.append("false");
+        pos += 5;
+        return true;
+    }
+    if (s.substr(pos).starts_with("null")) {
+        out_json.append("null");
+        pos += 4;
+        return true;
+    }
+    // Number
+    if (s[pos] == '-' || std::isdigit(static_cast<unsigned char>(s[pos]))) {
+        const std::size_t start = pos;
+        if (s[pos] == '-') ++pos;
+        while (pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[pos])) ||
+                                  s[pos] == '.' || s[pos] == 'e' || s[pos] == 'E' ||
+                                  s[pos] == '+' || s[pos] == '-')) {
+            ++pos;
+        }
+        out_json.append(s.substr(start, pos - start));
+        return true;
+    }
+    // Fallback unquoted literal up to ',' or '}' or ']'
+    const std::size_t start = pos;
+    while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']') ++pos;
+    std::size_t end = pos;
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) --end;
+    if (end == start) return false;
+    out_json.append(json::escape_string(s.substr(start, end - start)));
+    return true;
+}
+
 // Check if a raw parameter value is a valid structured JSON value (object/array/bool/number/null)
 bool try_format_param_value_as_json(std::string_view raw, std::string& out_json) {
     // Strip single leading/trailing newline that Qwen3.5 XML template adds around parameter values
@@ -69,8 +237,13 @@ bool try_format_param_value_as_json(std::string_view raw, std::string& out_json)
 
 }  // namespace
 
-QwenStreamParser::QwenStreamParser(bool starts_in_thinking)
-    : state_(starts_in_thinking ? State::Thinking : State::Content) {}
+QwenStreamParser::QwenStreamParser(bool starts_in_thinking, bool is_gemma4)
+    : state_(starts_in_thinking ? State::Thinking : State::Content),
+      is_gemma4_(is_gemma4),
+      think_open_(is_gemma4 ? kGemmaThinkOpen : kThinkOpen),
+      think_close_(is_gemma4 ? kGemmaThinkClose : kThinkClose),
+      tool_open_(is_gemma4 ? kGemmaToolOpen : kToolOpen),
+      tool_close_(is_gemma4 ? kGemmaToolClose : kToolClose) {}
 
 std::string_view QwenStreamParser::trim(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
@@ -97,6 +270,21 @@ bool QwenStreamParser::parse_tool_call_body(std::string_view body, ParsedToolCal
     if (trimmed.empty()) return false;
 
     out.id = "call_iearc_" + std::to_string(call_index);
+
+    // Format 0: Gemma 4 native DSL: call:FUNC_NAME{key:<|"|>val<|"|>,num:42}
+    if (trimmed.starts_with("call:")) {
+        const std::size_t brace = trimmed.find('{', 5);
+        if (brace == std::string_view::npos) return false;
+        out.name = std::string(trim(trimmed.substr(5, brace - 5)));
+        if (out.name.empty()) return false;
+        std::size_t pos = brace;
+        std::string args_json;
+        if (!parse_gemma_dsl_object(trimmed, pos, args_json)) {
+            return false;
+        }
+        out.arguments_json = std::move(args_json);
+        return true;
+    }
 
     // Format 1: Qwen 3.5 XML format:
     //   <function=NAME>
@@ -182,18 +370,31 @@ void QwenStreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& ou
 
     while (!buf_.empty()) {
         if (state_ == State::Thinking) {
-            const std::size_t close_pos = buf_.find(kThinkClose);
+            if (strip_leading_nl_in_think_) {
+                if (buf_[0] == '\n') {
+                    buf_.erase(0, 1);
+                    strip_leading_nl_in_think_ = false;
+                    if (buf_.empty()) break;
+                } else if (buf_[0] == '\r') {
+                    buf_.erase(0, 1);
+                    if (buf_.empty()) break;
+                    continue;
+                } else {
+                    strip_leading_nl_in_think_ = false;
+                }
+            }
+            const std::size_t close_pos = buf_.find(think_close_);
             if (close_pos != std::string::npos) {
                 if (close_pos > 0) {
                     out_events.push_back(StreamEvent{
                         StreamEventKind::ReasoningDelta, buf_.substr(0, close_pos), {}});
                 }
-                buf_.erase(0, close_pos + kThinkClose.size());
+                buf_.erase(0, close_pos + think_close_.size());
                 state_ = State::Content;
                 strip_leading_ws_after_think_ = true;
                 continue;
             }
-            const std::size_t hold = partial_tag_suffix_len(buf_, kThinkClose);
+            const std::size_t hold = partial_tag_suffix_len(buf_, think_close_);
             const std::size_t emit_len = buf_.size() - hold;
             if (emit_len > 0) {
                 out_events.push_back(StreamEvent{
@@ -204,10 +405,10 @@ void QwenStreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& ou
         }
 
         if (state_ == State::ToolCall) {
-            const std::size_t close_pos = buf_.find(kToolClose);
+            const std::size_t close_pos = buf_.find(tool_close_);
             if (close_pos != std::string::npos) {
                 tool_buf_.append(buf_, 0, close_pos);
-                buf_.erase(0, close_pos + kToolClose.size());
+                buf_.erase(0, close_pos + tool_close_.size());
 
                 ParsedToolCall tc;
                 if (parse_tool_call_body(tool_buf_, tc, next_tool_index_++)) {
@@ -221,7 +422,7 @@ void QwenStreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& ou
                 strip_leading_ws_after_think_ = true;
                 continue;
             }
-            const std::size_t hold = partial_tag_suffix_len(buf_, kToolClose);
+            const std::size_t hold = partial_tag_suffix_len(buf_, tool_close_);
             const std::size_t take_len = buf_.size() - hold;
             if (take_len > 0) {
                 tool_buf_.append(buf_, 0, take_len);
@@ -239,8 +440,8 @@ void QwenStreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& ou
             strip_leading_ws_after_think_ = false;
         }
 
-        const std::size_t t_pos = buf_.find(kThinkOpen);
-        const std::size_t tc_pos = buf_.find(kToolOpen);
+        const std::size_t t_pos = buf_.find(think_open_);
+        const std::size_t tc_pos = buf_.find(tool_open_);
         const std::size_t next_tag = std::min(t_pos, tc_pos);
 
         if (next_tag != std::string::npos) {
@@ -249,10 +450,11 @@ void QwenStreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& ou
                     StreamEventKind::ContentDelta, buf_.substr(0, next_tag), {}});
             }
             if (next_tag == t_pos) {
-                buf_.erase(0, next_tag + kThinkOpen.size());
+                buf_.erase(0, next_tag + think_open_.size());
                 state_ = State::Thinking;
+                strip_leading_nl_in_think_ = is_gemma4_;
             } else {
-                buf_.erase(0, next_tag + kToolOpen.size());
+                buf_.erase(0, next_tag + tool_open_.size());
                 tool_buf_.clear();
                 state_ = State::ToolCall;
             }
@@ -260,8 +462,8 @@ void QwenStreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& ou
         }
 
         const std::size_t hold = std::max(
-            partial_tag_suffix_len(buf_, kThinkOpen),
-            partial_tag_suffix_len(buf_, kToolOpen));
+            partial_tag_suffix_len(buf_, think_open_),
+            partial_tag_suffix_len(buf_, tool_open_));
         const std::size_t emit_len = buf_.size() - hold;
         if (emit_len > 0) {
             out_events.push_back(StreamEvent{

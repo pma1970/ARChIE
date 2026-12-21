@@ -124,6 +124,26 @@ int main() {
         REQUIRE(args0.find("lines")->as_array().size() == 2, "Gemma4 lines array mismatch");
         REQUIRE(args0.find("meta")->find("ok")->as_bool() == true, "Gemma4 nested bool mismatch");
         REQUIRE(tools[1].name == "ping" && tools[1].arguments_json == "{}", "Gemma4 empty tool call mismatch");
+
+        // Backtick-quoted JS code containing braces, commas, and `${SIZE}px` template literals
+        const std::string js_raw =
+            "<|tool_call>call:edit{"
+            "newString:<|\"|>const x = `${SIZE}px`;<|\"|>,"
+            "oldString:`const COLORS = { face: '#1e293b', rim: '#334155' }; const s = `${SIZE}px`;`,"
+            "path:<|\"|>clock.html<|\"|>"
+            "}<tool_call|>";
+        iearc::server::QwenStreamParser js_parser(false, true);
+        std::vector<iearc::server::StreamEvent> js_evs;
+        js_parser.feed(js_raw, js_evs);
+        js_parser.finish(js_evs);
+        REQUIRE(js_evs.size() == 1 && js_evs[0].kind == iearc::server::StreamEventKind::ToolCall,
+                "Expected single parsed Gemma4 backtick tool call");
+        const auto js_args = iearc::json::parse(js_evs[0].tool_call.arguments_json);
+        REQUIRE(js_args.find("path") && js_args.find("path")->as_string() == "clock.html",
+                "Gemma4 backtick tool call lost path field!");
+        REQUIRE(js_args.find("oldString")->as_string().find("rim: '#334155'") != std::string::npos,
+                "Gemma4 backtick oldString truncated at comma/brace!");
+
         std::cout << "[PASS] test_stream_parser_gemma4_dsl\n";
     }
 

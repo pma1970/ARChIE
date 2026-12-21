@@ -118,6 +118,60 @@ bool parse_gemma_dsl_value(std::string_view s, std::size_t& pos, std::string& ou
         }
         return false;
     }
+    // Backtick-quoted string fallback (Gemma 4 occasionally quotes multiline JS/code blocks with `...`)
+    if (s[pos] == '`') {
+        const bool triple = s.substr(pos).starts_with("```");
+        pos += triple ? 3 : 1;
+        const std::size_t start = pos;
+        std::size_t end_pos = std::string_view::npos;
+        std::size_t next_pos = pos;
+
+        auto looks_like_field_end = [&](std::size_t after) -> bool {
+            std::size_t p = after;
+            skip_ws(s, p);
+            if (p >= s.size()) return true;
+            if (s[p] == '}') {
+                std::size_t p2 = p + 1;
+                skip_ws(s, p2);
+                return p2 >= s.size();
+            }
+            if (s[p] == ',') {
+                ++p;
+                skip_ws(s, p);
+                if (p < s.size() && (std::isalpha(static_cast<unsigned char>(s[p])) || s[p] == '_')) {
+                    while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_')) ++p;
+                    skip_ws(s, p);
+                    return p < s.size() && s[p] == ':';
+                }
+            }
+            return false;
+        };
+
+        while (pos < s.size()) {
+            if (s.substr(pos).starts_with(kGemmaQuote) && looks_like_field_end(pos + kGemmaQuote.size())) {
+                end_pos = pos;
+                next_pos = pos + kGemmaQuote.size();
+                break;
+            }
+            if (triple && s.substr(pos).starts_with("```") && looks_like_field_end(pos + 3)) {
+                end_pos = pos;
+                next_pos = pos + 3;
+                break;
+            }
+            if (!triple && s[pos] == '`' && looks_like_field_end(pos + 1)) {
+                end_pos = pos;
+                next_pos = pos + 1;
+                break;
+            }
+            ++pos;
+        }
+        if (end_pos != std::string_view::npos) {
+            out_json.append(json::escape_string(s.substr(start, end_pos - start)));
+            pos = next_pos;
+            return true;
+        }
+        pos = start - (triple ? 3 : 1);
+    }
     // Nested object
     if (s[pos] == '{') {
         return parse_gemma_dsl_object(s, pos, out_json);

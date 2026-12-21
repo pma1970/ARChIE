@@ -9,12 +9,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -242,67 +245,246 @@ bool check_stop_sequences(std::string_view generated_text, const std::vector<std
     return false;
 }
 
+std::string get_env_str(const char* name) {
+#ifdef _WIN32
+    char* val = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&val, &len, name) == 0 && val != nullptr) {
+        std::string s(val);
+        std::free(val);
+        return s;
+    }
+    return "";
+#else
+    const char* val = std::getenv(name);
+    return val ? std::string(val) : "";
+#endif
+}
+
+std::string canonical_model_id_from_stem(const std::string& stem) {
+    const std::string low = to_lower_ascii(stem);
+    if (low == "qwen35-9b") return "qwen3.5-9b";
+    if (low == "qwen35-35b-a3b") return "qwen3.5-35b-a3b";
+    return stem;
+}
+
+std::string normalize_model_key(std::string_view raw) {
+    std::string s = to_lower_ascii(raw);
+    if (s.starts_with("iearc/")) s.erase(0, 6);
+    if (s.ends_with(".q4arc")) s.resize(s.size() - 6);
+    return s;
+}
+
 }  // namespace
 
 LocalOpenAIServer::LocalOpenAIServer(
     DeviceContext& ctx,
-    Qwen35Model& model,
-    const BpeTokenizer& tokenizer,
     MemoryTracker& tracker,
-    const ServerConfig& cfg,
-    vision::QwenVisionEncoder* vision_encoder)
+    const ServerConfig& cfg)
     : ctx_(ctx),
-      model_(model),
-      tokenizer_(tokenizer),
       tracker_(tracker),
-      cfg_(cfg),
-      vision_encoder_(vision_encoder),
-      state_(ctx, model.config().to_state_config(cfg.max_seq_len), &tracker),
-      prefix_cache_(ctx, model.config().to_state_config(cfg.max_seq_len), &tracker) {
-    if (cfg_.enable_speculative) {
-        spec_ckpt_ = std::make_unique<SpecCheckpointBuffer>(
-            ctx, model.config().to_state_config(cfg.max_seq_len), 4, &tracker);
+      cfg_(cfg) {
+    namespace fs = std::filesystem;
+    if (cfg_.models_dir.empty() && !cfg_.initial_model_path.empty()) {
+        std::error_code ec;
+        const fs::path p = fs::absolute(fs::path(cfg_.initial_model_path), ec);
+        if (!ec && p.has_parent_path()) {
+            cfg_.models_dir = p.parent_path().string();
+        }
     }
 
-    // Populate static telemetry metadata for Live TUI & /health
+    // Static host/device telemetry fields
     telemetry_.host = cfg_.host;
     telemetry_.port = cfg_.port;
-    telemetry_.model_id = cfg_.model_id;
-    telemetry_.model_name = model_.config().model_name;
-    telemetry_.architecture = model_.config().architecture;
     telemetry_.device_name = ctx_.info().name;
     telemetry_.driver_version = ctx_.info().driver_version;
     telemetry_.compute_units = ctx_.info().max_compute_units;
     telemetry_.global_mem_bytes = ctx_.info().global_mem_size;
-    telemetry_.n_layers = model_.config().n_layers;
-    telemetry_.hidden_size = model_.config().hidden_size;
-    telemetry_.expert_count = model_.config().expert_count;
-    telemetry_.expert_used_count = model_.config().expert_used_count;
-    telemetry_.mmap_moe_layers = model_.mmap_moe_layers();
     telemetry_.max_seq_len = cfg_.max_seq_len;
     telemetry_.default_max_tokens = cfg_.default_max_tokens;
-    telemetry_.total_weight_bytes = model_.weight_bytes();
-    telemetry_.device_weight_bytes = model_.device_weight_bytes();
-    telemetry_.mmap_weight_bytes = model_.mmap_weight_bytes();
-    telemetry_.active_weight_bytes = model_.active_weight_bytes();
     telemetry_.prefix_cache_enabled = cfg_.enable_prefix_cache;
     telemetry_.speculative_enabled = cfg_.enable_speculative;
-    telemetry_.vision_enabled = (vision_encoder_ != nullptr && vision_encoder_->is_loaded());
-    telemetry_.ple_enabled = model_.config().has_ple;
     telemetry_.thinking_enabled = cfg_.default_enable_thinking;
 
+    load_model(cfg_.initial_model_path, cfg_.model_id);
+}
+
+std::vector<ModelCatalogEntry> LocalOpenAIServer::scan_models_catalog() const {
+    namespace fs = std::filesystem;
+    std::vector<ModelCatalogEntry> entries;
+    if (cfg_.models_dir.empty()) return entries;
+
+    std::error_code ec;
+    if (!fs::exists(cfg_.models_dir, ec) || !fs::is_directory(cfg_.models_dir, ec)) {
+        return entries;
+    }
+
+    for (const auto& de : fs::directory_iterator(cfg_.models_dir, ec)) {
+        if (ec) break;
+        if (!de.is_regular_file(ec)) continue;
+        const fs::path p = de.path();
+        if (to_lower_ascii(p.extension().string()) != ".q4arc") continue;
+        const std::string stem = p.stem().string();
+        const std::string cid = canonical_model_id_from_stem(stem);
+        ModelCatalogEntry e;
+        e.id = cid;
+        e.path = fs::absolute(p, ec).string();
+        e.aliases.push_back(to_lower_ascii(cid));
+        const std::string low_stem = to_lower_ascii(stem);
+        if (low_stem != to_lower_ascii(cid)) {
+            e.aliases.push_back(low_stem);
+        }
+        entries.push_back(std::move(e));
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return a.id < b.id;
+    });
+    return entries;
+}
+
+bool LocalOpenAIServer::resolve_model_request(std::string_view requested, ModelCatalogEntry& out) const {
+    const std::string key = normalize_model_key(requested);
+    if (key.empty()) return false;
+
+    const auto catalog = scan_models_catalog();
+    for (const auto& e : catalog) {
+        for (const auto& a : e.aliases) {
+            if (a == key) {
+                out = e;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void LocalOpenAIServer::load_model(const std::string& model_path, const std::string& model_id) {
+    namespace fs = std::filesystem;
+    ScopedTimer swap_timer("load_model");
+
+    // 1. Release all existing GPU allocations BEFORE allocating the next model (strictly respects 16.39 GiB WDDM cap!)
+    ctx_.sync();
+    spec_ckpt_.reset();
+    prefix_cache_.reset();
+    state_.reset();
+    vision_encoder_.reset();
+    model_.reset();
+    tokenizer_.reset();
+    file_.reset();
+    ctx_.sync();
+
+    // 2. Open new .q4arc and embedded tokenizer
+    auto new_file = std::make_unique<Q4ArcFile>(Q4ArcFile::open(model_path));
+    auto new_tok = std::make_unique<BpeTokenizer>(BpeTokenizer::from_q4arc(*new_file));
+    const auto pre_cfg = Qwen35Model::parse_config(*new_file);
+    const auto state_cfg = pre_cfg.to_state_config(cfg_.max_seq_len);
+
+    // Auto-resolve Qwen 4 PLE & Vision GGUFs so swapping Gemma 4 -> Qwen 4 seamlessly enables PLE + Vision!
+    std::string effective_ple;
+    std::string effective_mmproj;
+    std::error_code ec;
+    const std::string user_home = get_env_str("USERPROFILE");
+    const fs::path default_q4_dir = user_home.empty()
+        ? fs::path()
+        : (fs::path(user_home) / ".lmstudio" / "models" / "unsloth" / "Qwen4-35B-A3B-GGUF");
+
+    if (pre_cfg.has_ple) {
+        if (!cfg_.ple_gguf_path.empty() && fs::exists(cfg_.ple_gguf_path, ec)) {
+            effective_ple = cfg_.ple_gguf_path;
+        } else if (!default_q4_dir.empty()) {
+            const fs::path cand = default_q4_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf";
+            if (fs::exists(cand, ec)) effective_ple = cand.string();
+        }
+    }
+    if (pre_cfg.is_qwen4()) {
+        if (!cfg_.mmproj_path.empty() && fs::exists(cfg_.mmproj_path, ec)) {
+            effective_mmproj = cfg_.mmproj_path;
+        } else if (!default_q4_dir.empty()) {
+            const fs::path cand = default_q4_dir / "mmproj-F16.gguf";
+            if (fs::exists(cand, ec)) effective_mmproj = cand.string();
+        }
+    }
+
+    const std::uint64_t state_bytes =
+        state_cfg.estimate_state_bytes() * (cfg_.enable_prefix_cache ? 2ULL : 1ULL);
+    const std::uint64_t spec_bytes =
+        cfg_.enable_speculative ? state_cfg.estimate_spec_checkpoint_bytes(4) : 0ULL;
+    const std::uint64_t vision_bytes = effective_mmproj.empty() ? 0ULL : (200ULL * 1024ULL * 1024ULL);
+    const std::uint64_t safety_margin = 450ULL * 1024ULL * 1024ULL;
+    const std::uint64_t headroom_bytes = state_bytes + spec_bytes + vision_bytes + safety_margin;
+
+    auto new_model = std::make_unique<Qwen35Model>(
+        ctx_, *new_file, cfg_.prefill_chunk, AllocKind::Device, &tracker_, effective_ple, headroom_bytes);
+
+    std::unique_ptr<vision::QwenVisionEncoder> new_vision;
+    if (!effective_mmproj.empty()) {
+        new_vision = std::make_unique<vision::QwenVisionEncoder>(
+            vision::QwenVisionEncoder::load_gguf(ctx_, effective_mmproj, &tracker_));
+    }
+
+    auto new_state = std::make_unique<HybridSequenceState>(
+        ctx_, new_model->config().to_state_config(cfg_.max_seq_len), &tracker_);
+    auto new_prefix = std::make_unique<PrefixStateCache>(
+        ctx_, new_model->config().to_state_config(cfg_.max_seq_len), &tracker_);
+    std::unique_ptr<SpecCheckpointBuffer> new_spec;
+    if (cfg_.enable_speculative) {
+        new_spec = std::make_unique<SpecCheckpointBuffer>(
+            ctx_, new_model->config().to_state_config(cfg_.max_seq_len), 4, &tracker_);
+    }
+
+    file_ = std::move(new_file);
+    tokenizer_ = std::move(new_tok);
+    model_ = std::move(new_model);
+    vision_encoder_ = std::move(new_vision);
+    state_ = std::move(new_state);
+    prefix_cache_ = std::move(new_prefix);
+    spec_ckpt_ = std::move(new_spec);
+
+    cfg_.model_id = model_id;
+    current_model_path_ = fs::absolute(fs::path(model_path), ec).string();
+    if (ec) current_model_path_ = model_path;
+
+    // Update TUI telemetry metadata under history_mu (100% data-race free)
+    {
+        std::lock_guard<std::mutex> lock(telemetry_.history_mu);
+        telemetry_.model_id = cfg_.model_id;
+        telemetry_.model_name = model_->config().model_name;
+        telemetry_.architecture = model_->config().architecture;
+        telemetry_.n_layers = model_->config().n_layers;
+        telemetry_.hidden_size = model_->config().hidden_size;
+        telemetry_.expert_count = model_->config().expert_count;
+        telemetry_.expert_used_count = model_->config().expert_used_count;
+        telemetry_.mmap_moe_layers = model_->mmap_moe_layers();
+        telemetry_.max_seq_len = cfg_.max_seq_len;
+        telemetry_.total_weight_bytes = model_->weight_bytes();
+        telemetry_.device_weight_bytes = model_->device_weight_bytes();
+        telemetry_.mmap_weight_bytes = model_->mmap_weight_bytes();
+        telemetry_.active_weight_bytes = model_->active_weight_bytes();
+        telemetry_.vision_enabled = (vision_encoder_ != nullptr && vision_encoder_->is_loaded());
+        telemetry_.ple_enabled = model_->config().has_ple && !effective_ple.empty();
+        telemetry_.swapping_to_model.clear();
+    }
+    telemetry_.current_seq_len.store(0, std::memory_order_relaxed);
+
     warmup_gpu();
+
+    std::ostringstream oss;
+    oss << "Active model ready: '" << cfg_.model_id << "' (" << model_->config().architecture
+        << ", " << format_bytes(model_->device_weight_bytes()) << " GPU) in "
+        << static_cast<int>(swap_timer.elapsed_ms()) << " ms";
+    log_msg(LogLevel::Info, "server", oss.str());
 }
 
 void LocalOpenAIServer::warmup_gpu() {
     ScopedTimer timer("gpu_jit_warmup");
     log_msg(LogLevel::Info, "server", "Running GPU kernel warm-up (prefill + decode) to eliminate cold JIT...");
-    state_.clear(ctx_.queue());
+    state_->clear(ctx_.queue());
     const std::int32_t dummy_prefill[2] = {1, 2};
-    model_.forward(dummy_prefill, 2, state_);
+    model_->forward(dummy_prefill, 2, *state_);
     const std::int32_t dummy_decode = 3;
-    model_.forward(&dummy_decode, 1, state_);
-    state_.clear(ctx_.queue());
+    model_->forward(&dummy_decode, 1, *state_);
+    state_->clear(ctx_.queue());
     ctx_.sync();
 
     std::ostringstream oss;
@@ -400,6 +582,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                      << "{\"status\":\"ok\""
                      << ",\"device\":" << json::escape_string(ctx_.info().name)
                      << ",\"model\":" << json::escape_string(cfg_.model_id)
+                     << ",\"auto_swap\":" << (cfg_.auto_swap_models ? "true" : "false")
+                     << ",\"model_swaps\":" << metrics_.model_swaps
                      << ",\"total_requests\":" << metrics_.total_requests
                      << ",\"aborted_requests\":" << metrics_.aborted_requests
                      << ",\"prefix_cache_hits\":" << metrics_.prefix_cache_hits
@@ -412,11 +596,25 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                      << "}";
                 send_json_response(client, 200, "OK", body.str());
             } else if (req.method == "GET" && req.path == "/v1/models") {
+                const std::int64_t now_ts = unix_timestamp();
+                std::vector<std::string> model_ids;
+                model_ids.push_back(cfg_.model_id);
+                if (cfg_.auto_swap_models) {
+                    for (const auto& entry : scan_models_catalog()) {
+                        if (to_lower_ascii(entry.id) != to_lower_ascii(cfg_.model_id)) {
+                            model_ids.push_back(entry.id);
+                        }
+                    }
+                }
                 std::ostringstream body;
-                body << "{\"object\":\"list\",\"data\":[{"
-                     << "\"id\":" << json::escape_string(cfg_.model_id)
-                     << ",\"object\":\"model\",\"created\":" << unix_timestamp()
-                     << ",\"owned_by\":\"InferenceEngineARC\"}]}";
+                body << "{\"object\":\"list\",\"data\":[";
+                for (std::size_t i = 0; i < model_ids.size(); ++i) {
+                    if (i > 0) body << ",";
+                    body << "{\"id\":" << json::escape_string(model_ids[i])
+                         << ",\"object\":\"model\",\"created\":" << now_ts
+                         << ",\"owned_by\":\"InferenceEngineARC\"}";
+                }
+                body << "]}";
                 send_json_response(client, 200, "OK", body.str());
             } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
                 ++metrics_.total_requests;
@@ -425,6 +623,58 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const json::Value jreq = json::parse(req.body);
 
                 const bool stream = jreq.find("stream") ? jreq.find("stream")->as_bool(false) : false;
+                bool sse_headers_sent = false;
+
+                // Automatic on-demand hot-swap when OpenCode / Pi requests a different model from models_dir!
+                if (cfg_.auto_swap_models) {
+                    if (const auto* mv = jreq.find("model"); mv && mv->is_string() && !mv->as_string().empty()) {
+                        ModelCatalogEntry target;
+                        if (resolve_model_request(mv->as_string(), target) &&
+                            to_lower_ascii(target.path) != to_lower_ascii(current_model_path_)) {
+                            log_msg(LogLevel::Info, "server",
+                                    "Auto-swapping model '" + cfg_.model_id + "' -> '" + target.id + "'...");
+                            {
+                                std::lock_guard<std::mutex> lock(telemetry_.history_mu);
+                                telemetry_.swapping_to_model = target.id;
+                            }
+                            telemetry_.state.store(static_cast<int>(ModelRunState::Loading), std::memory_order_relaxed);
+
+                            // Send SSE headers BEFORE unloading/reloading and pulse `: keepalive\n\n` every 2.5s
+                            // so OpenCode / Pi never hit headersTimeout or UND_ERR_BODY_TIMEOUT during reload!
+                            std::atomic<bool> swap_done{false};
+                            std::thread swap_keepalive;
+                            if (stream) {
+                                if (!send_sse_headers(client)) {
+                                    telemetry_.state.store(static_cast<int>(ModelRunState::Idle), std::memory_order_relaxed);
+                                    close_socket(client);
+                                    continue;
+                                }
+                                sse_headers_sent = true;
+                                swap_keepalive = std::thread([&]() {
+                                    while (!swap_done.load(std::memory_order_acquire)) {
+                                        for (int step = 0; step < 25 && !swap_done.load(std::memory_order_acquire); ++step) {
+                                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                                        }
+                                        if (swap_done.load(std::memory_order_acquire)) break;
+                                        if (!send_all(client, ": keepalive\n\n")) break;
+                                    }
+                                });
+                            }
+
+                            try {
+                                load_model(target.path, target.id);
+                                ++metrics_.model_swaps;
+                            } catch (...) {
+                                swap_done.store(true, std::memory_order_release);
+                                if (swap_keepalive.joinable()) swap_keepalive.join();
+                                telemetry_.state.store(static_cast<int>(ModelRunState::Error), std::memory_order_relaxed);
+                                throw;
+                            }
+                            swap_done.store(true, std::memory_order_release);
+                            if (swap_keepalive.joinable()) swap_keepalive.join();
+                        }
+                    }
+                }
                 int max_tokens = cfg_.default_max_tokens;
                 if (const auto* mt = jreq.find("max_tokens"); mt && mt->is_number())
                     max_tokens = static_cast<int>(mt->as_int());
@@ -466,10 +716,10 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 }
 
                 const RenderedChatPrompt rendered = render_qwen35_chat_prompt(
-                    jreq, cfg_.default_enable_thinking, model_.config().is_qwen4(),
-                    cfg_.default_system_prompt, model_.config().is_gemma4());
+                    jreq, cfg_.default_enable_thinking, model_->config().is_qwen4(),
+                    cfg_.default_system_prompt, model_->config().is_gemma4());
                 std::vector<std::int32_t> prompt_tokens =
-                    tokenizer_.encode(rendered.full_prompt, /*parse_special=*/true);
+                    tokenizer_->encode(rendered.full_prompt, /*parse_special=*/true);
 
                 // Optional Multimodal Vision expansion: encode OpenAI image_url items and expand <|image_pad|>
                 bool has_vision = false;
@@ -479,8 +729,10 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 std::int64_t mrope_delta = 0;
                 if (!rendered.image_urls.empty()) {
                     if (vision_encoder_ == nullptr || !vision_encoder_->is_loaded()) {
-                        send_json_response(client, 400, "Bad Request",
-                                           "{\"error\":{\"message\":\"Image received but server was started without --mmproj\"}}");
+                        if (!sse_headers_sent) {
+                            send_json_response(client, 400, "Bad Request",
+                                               "{\"error\":{\"message\":\"Image received but active model has no Vision projector\"}}");
+                        }
                         close_socket(client);
                         continue;
                     }
@@ -489,8 +741,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     for (const auto& u : rendered.image_urls) {
                         encs.push_back(vision_encoder_->encode_data_url(u));
                     }
-                    const std::int32_t img_pad_id = tokenizer_.encode("<|image_pad|>", true).front();
-                    const std::size_t H = model_.config().hidden_size;
+                    const std::int32_t img_pad_id = tokenizer_->encode("<|image_pad|>", true).front();
+                    const std::size_t H = model_->config().hidden_size;
                     const std::size_t sm = vision_encoder_->config().spatial_merge_size;
                     std::vector<std::int32_t> expanded;
                     std::size_t img_idx = 0;
@@ -530,8 +782,10 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 }
 
                 if (prompt_tokens.empty() || prompt_tokens.size() >= cfg_.max_seq_len) {
-                    send_json_response(client, 400, "Bad Request",
-                                       "{\"error\":{\"message\":\"Prompt empty or exceeds max_seq_len\"}}");
+                    if (!sse_headers_sent) {
+                        send_json_response(client, 400, "Bad Request",
+                                           "{\"error\":{\"message\":\"Prompt empty or exceeds max_seq_len\"}}");
+                    }
                     close_socket(client);
                     continue;
                 }
@@ -540,9 +794,12 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const std::int64_t created = unix_timestamp();
 
                 // Send SSE headers immediately BEFORE prefill/prefix-cache so HTTP clients never hit headersTimeout!
-                if (stream && !send_sse_headers(client)) {
-                    close_socket(client);
-                    continue;
+                if (stream && !sse_headers_sent) {
+                    if (!send_sse_headers(client)) {
+                        close_socket(client);
+                        continue;
+                    }
+                    sse_headers_sent = true;
                 }
 
                 // Periodic W3C SSE keepalive comment (`: keepalive\n\n`) every 3s prevents Node.js/undici
@@ -579,10 +836,10 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 telemetry_.active_gen_tokens.store(0, std::memory_order_relaxed);
                 telemetry_.active_max_tokens.store(static_cast<std::size_t>(std::max(1, max_tokens)), std::memory_order_relaxed);
 
-                state_.clear(ctx_.queue());
+                state_->clear(ctx_.queue());
                 std::size_t cached_prefix = 0;
                 if (cfg_.enable_prefix_cache) {
-                    cached_prefix = prefix_cache_.try_restore(ctx_.queue(), prompt_tokens, state_);
+                    cached_prefix = prefix_cache_->try_restore(ctx_.queue(), prompt_tokens, *state_);
                     if (cached_prefix > 0) {
                         ++metrics_.prefix_cache_hits;
                         telemetry_.prefix_cache_hits.store(metrics_.prefix_cache_hits, std::memory_order_relaxed);
@@ -590,7 +847,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     } else if (!rendered.system_prefix.empty()) {
                         // Prefill system+tools prefix first and snapshot it for future turns!
                         std::vector<std::int32_t> sys_toks =
-                            tokenizer_.encode(rendered.system_prefix, /*parse_special=*/true);
+                            tokenizer_->encode(rendered.system_prefix, /*parse_special=*/true);
                         if (!sys_toks.empty() && sys_toks.size() < prompt_tokens.size()) {
                             bool matches = true;
                             for (std::size_t i = 0; i < sys_toks.size(); ++i) {
@@ -600,10 +857,10 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                                 }
                             }
                             if (matches) {
-                                const float* sys_ok = model_.forward(
-                                    sys_toks.data(), sys_toks.size(), state_, keepalive_and_check);
+                                const float* sys_ok = model_->forward(
+                                    sys_toks.data(), sys_toks.size(), *state_, keepalive_and_check);
                                 if (sys_ok != nullptr) {
-                                    prefix_cache_.save(ctx_.queue(), sys_toks, state_);
+                                    prefix_cache_->save(ctx_.queue(), sys_toks, *state_);
                                     cached_prefix = sys_toks.size();
                                 } else {
                                     aborted = true;
@@ -631,15 +888,15 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const auto t_prefill_start = std::chrono::steady_clock::now();
                 const std::size_t rem_tokens = prompt_tokens.size() - cached_prefix;
                 const float* logits = has_vision
-                    ? model_.forward_multimodal(
+                    ? model_->forward_multimodal(
                           prompt_tokens.data() + cached_prefix,
-                          custom_embds.data() + cached_prefix * model_.config().hidden_size,
+                          custom_embds.data() + cached_prefix * model_->config().hidden_size,
                           custom_mask.data() + cached_prefix,
-                          rem_tokens, state_,
+                          rem_tokens, *state_,
                           mrope_pos.data() + cached_prefix * 3,
                           keepalive_and_check)
-                    : model_.forward(
-                          prompt_tokens.data() + cached_prefix, rem_tokens, state_, keepalive_and_check);
+                    : model_->forward(
+                          prompt_tokens.data() + cached_prefix, rem_tokens, *state_, keepalive_and_check);
                 if (logits == nullptr || aborted) {
                     ++metrics_.aborted_requests;
                     telemetry_.aborted_requests.store(metrics_.aborted_requests, std::memory_order_relaxed);
@@ -651,21 +908,21 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     continue;
                 }
                 if (has_vision) {
-                    state_.set_mrope_pos_delta(mrope_delta);
+                    state_->set_mrope_pos_delta(mrope_delta);
                 }
                 Sampler sampler(sp);
-                std::int32_t next_tok = sampler.sample(logits, model_.config().vocab_size, &prompt_tokens);
+                std::int32_t next_tok = sampler.sample(logits, model_->config().vocab_size, &prompt_tokens);
                 const auto t_prefill_end = std::chrono::steady_clock::now();
                 const double ttft_ms =
                     std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
                 const double prefill_tps_now = (ttft_ms > 0.0) ? (static_cast<double>(rem_tokens) * 1000.0 / ttft_ms) : 0.0;
                 telemetry_.last_ttft_ms.store(ttft_ms, std::memory_order_relaxed);
                 telemetry_.last_prefill_tps.store(prefill_tps_now, std::memory_order_relaxed);
-                telemetry_.current_seq_len.store(state_.seq_len(), std::memory_order_relaxed);
+                telemetry_.current_seq_len.store(state_->seq_len(), std::memory_order_relaxed);
                 telemetry_.state.store(static_cast<int>(ModelRunState::Generating), std::memory_order_relaxed);
 
                 // Prepare incremental parser + streaming/accumulation buffers
-                QwenStreamParser parser(rendered.starts_in_thinking, model_.config().is_gemma4());
+                QwenStreamParser parser(rendered.starts_in_thinking, model_->config().is_gemma4());
                 std::vector<StreamEvent> events;
                 std::string full_content;
                 std::string full_reasoning;
@@ -724,7 +981,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const auto t_decode_start = std::chrono::steady_clock::now();
                 std::size_t n_gen = 0;
                 std::vector<std::int32_t> recent = prompt_tokens;
-                const std::size_t vocab_size = model_.config().vocab_size;
+                const std::size_t vocab_size = model_->config().vocab_size;
 
                 const bool use_spec = cfg_.enable_speculative && spec_ckpt_ != nullptr;
                 NGramDrafter drafter(/*max_draft=*/4, /*min_ngram=*/2, /*max_ngram=*/4);
@@ -733,19 +990,19 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 std::vector<std::int32_t> verify_batch;
 
                 auto emit_single_token = [&](std::int32_t tok) -> bool {
-                    if (tokenizer_.is_eos(tok)) return false;
+                    if (tokenizer_->is_eos(tok)) return false;
                     ++n_gen;
                     recent.push_back(tok);
 
                     // Zero-overhead atomic live telemetry update for Strata TUI
                     telemetry_.active_gen_tokens.store(n_gen, std::memory_order_relaxed);
-                    telemetry_.current_seq_len.store(state_.seq_len(), std::memory_order_relaxed);
+                    telemetry_.current_seq_len.store(state_->seq_len(), std::memory_order_relaxed);
                     if (n_gen > 1) {
                         const auto now_t = std::chrono::steady_clock::now();
                         const double el_ms = std::chrono::duration<double, std::milli>(now_t - t_decode_start).count();
                         if (el_ms > 5.0) {
                             const double cur_tps = static_cast<double>(n_gen - 1) * 1000.0 / el_ms;
-                            const double cur_bw = (static_cast<double>(model_.active_weight_bytes()) / 1e9) * cur_tps;
+                            const double cur_bw = (static_cast<double>(model_->active_weight_bytes()) / 1e9) * cur_tps;
                             telemetry_.live_decode_tps.store(cur_tps, std::memory_order_relaxed);
                             telemetry_.live_bw_gbs.store(cur_bw, std::memory_order_relaxed);
                             if ((n_gen & 3u) == 0u) {
@@ -755,7 +1012,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                         }
                     }
 
-                    const std::string piece = tokenizer_.decode_token(tok, /*skip_special=*/false);
+                    const std::string piece = tokenizer_->decode_token(tok, /*skip_special=*/false);
                     raw_generated.append(piece);
 
                     events.clear();
@@ -779,7 +1036,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     if (!keepalive_and_check()) {
                         break;
                     }
-                    if (state_.seq_len() >= cfg_.max_seq_len) break;
+                    if (state_->seq_len() >= cfg_.max_seq_len) break;
 
                     if (use_spec) {
                         drafter.draft(recent, draft_toks);
@@ -787,8 +1044,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             draft_toks.size(),
                             std::min<std::size_t>(
                                 static_cast<std::size_t>(max_tokens) - n_gen - 1,
-                                (cfg_.max_seq_len > state_.seq_len() + 1)
-                                    ? (cfg_.max_seq_len - state_.seq_len() - 1)
+                                (cfg_.max_seq_len > state_->seq_len() + 1)
+                                    ? (cfg_.max_seq_len - state_->seq_len() - 1)
                                     : 0));
                         if (max_allowed > 0) {
                             draft_toks.resize(max_allowed);
@@ -796,9 +1053,9 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             verify_batch.push_back(next_tok);
                             verify_batch.insert(verify_batch.end(), draft_toks.begin(), draft_toks.end());
 
-                            const std::size_t start_seq = state_.seq_len();
-                            const float* multi_logits = model_.forward_verify(
-                                verify_batch.data(), verify_batch.size(), state_, spec_ckpt_.get());
+                            const std::size_t start_seq = state_->seq_len();
+                            const float* multi_logits = model_->forward_verify(
+                                verify_batch.data(), verify_batch.size(), *state_, spec_ckpt_.get());
 
                             ++spec_stats.verify_steps;
                             spec_stats.drafted_tokens += max_allowed;
@@ -827,7 +1084,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                                         multi_logits + max_allowed * vocab_size, vocab_size, &recent);
                                 } else {
                                     spec_ckpt_->restore_step(
-                                        ctx_.queue(), n_acc, state_, start_seq + n_acc + 1);
+                                        ctx_.queue(), n_acc, *state_, start_seq + n_acc + 1);
                                     ctx_.sync();
                                 }
                                 next_tok = bonus_tok;
@@ -840,7 +1097,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                         ++spec_stats.fallback_m1_steps;
                     }
 
-                    logits = model_.forward(&next_tok, 1, state_);
+                    logits = model_->forward(&next_tok, 1, *state_);
                     next_tok = sampler.sample(logits, vocab_size, &recent);
                     keep_going = emit_single_token(next_tok);
                 }
@@ -861,7 +1118,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const double decode_tps = (decode_ms > 0.0 && decode_steps > 0)
                     ? (static_cast<double>(decode_steps) * 1000.0 / decode_ms)
                     : 0.0;
-                const double eff_bw = (static_cast<double>(model_.active_weight_bytes()) / 1e9) * decode_tps;
+                const double eff_bw = (static_cast<double>(model_->active_weight_bytes()) / 1e9) * decode_tps;
 
                 metrics_.last_ttft_ms = ttft_ms;
                 metrics_.last_prefill_tps = prefill_tps;
@@ -875,7 +1132,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 telemetry_.last_decode_tps.store(decode_tps, std::memory_order_relaxed);
                 telemetry_.last_eff_bw_gbs.store(eff_bw, std::memory_order_relaxed);
                 telemetry_.aborted_requests.store(metrics_.aborted_requests, std::memory_order_relaxed);
-                telemetry_.current_seq_len.store(state_.seq_len(), std::memory_order_relaxed);
+                telemetry_.current_seq_len.store(state_->seq_len(), std::memory_order_relaxed);
                 if (spec_stats.drafted_tokens > 0) {
                     telemetry_.spec_drafted_total.fetch_add(spec_stats.drafted_tokens, std::memory_order_relaxed);
                     telemetry_.spec_accepted_total.fetch_add(spec_stats.accepted_tokens, std::memory_order_relaxed);
@@ -885,7 +1142,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 telemetry_.state.store(static_cast<int>(ModelRunState::Idle), std::memory_order_relaxed);
 
                 const bool hit_len_limit =
-                    !hit_stop && (static_cast<int>(n_gen) >= max_tokens || state_.seq_len() >= cfg_.max_seq_len);
+                    !hit_stop && (static_cast<int>(n_gen) >= max_tokens || state_->seq_len() >= cfg_.max_seq_len);
                 const std::string finish_reason = !all_tool_calls.empty()
                     ? "tool_calls"
                     : (hit_len_limit ? "length" : "stop");

@@ -17,9 +17,10 @@ namespace iearc::server {
 
 enum class ModelRunState : int {
     Idle = 0,
-    Reading = 1,
-    Generating = 2,
-    Error = 3,
+    Loading = 1,
+    Reading = 2,
+    Generating = 3,
+    Error = 4,
 };
 
 struct RequestRecord {
@@ -72,6 +73,7 @@ struct LiveTelemetry {
 
     // Hot atomic counters updated during prefill/decode (<50 ns overhead!)
     std::atomic<int> state{static_cast<int>(ModelRunState::Idle)};
+    std::string swapping_to_model;  // guarded by history_mu
     std::atomic<std::size_t> active_prompt_tokens{0};
     std::atomic<std::size_t> active_reused_tokens{0};
     std::atomic<std::size_t> active_gen_tokens{0};

@@ -473,7 +473,33 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
     const std::size_t act_gen = telemetry_.active_gen_tokens.load(std::memory_order_relaxed);
     const std::size_t act_max = std::max<std::size_t>(1, telemetry_.active_max_tokens.load(std::memory_order_relaxed));
     const std::size_t cur_seq = telemetry_.current_seq_len.load(std::memory_order_relaxed);
-    const std::size_t max_seq = std::max<std::size_t>(1, telemetry_.max_seq_len);
+
+    // Thread-safe snapshot of model metadata (may change live during hot-swap!)
+    std::string snap_model_id, snap_model_name, snap_arch, snap_swap_target;
+    std::size_t snap_n_layers = 0, snap_hidden = 0, snap_exp = 0, snap_exp_used = 0, snap_mmap_layers = 0;
+    std::size_t snap_max_seq = 1;
+    std::uint64_t snap_dev_w = 0, snap_mmap_w = 0, snap_tot_w = 0, snap_act_w = 0;
+    bool snap_ple = false, snap_vision = false;
+    {
+        std::lock_guard<std::mutex> lock(telemetry_.history_mu);
+        snap_model_id = telemetry_.model_id;
+        snap_model_name = telemetry_.model_name;
+        snap_arch = telemetry_.architecture;
+        snap_swap_target = telemetry_.swapping_to_model;
+        snap_n_layers = telemetry_.n_layers;
+        snap_hidden = telemetry_.hidden_size;
+        snap_exp = telemetry_.expert_count;
+        snap_exp_used = telemetry_.expert_used_count;
+        snap_mmap_layers = telemetry_.mmap_moe_layers;
+        snap_max_seq = std::max<std::size_t>(1, telemetry_.max_seq_len);
+        snap_dev_w = telemetry_.device_weight_bytes;
+        snap_mmap_w = telemetry_.mmap_weight_bytes;
+        snap_tot_w = telemetry_.total_weight_bytes;
+        snap_act_w = telemetry_.active_weight_bytes;
+        snap_ple = telemetry_.ple_enabled;
+        snap_vision = telemetry_.vision_enabled;
+    }
+    const std::size_t max_seq = snap_max_seq;
     const double gen_pct = (st == ModelRunState::Generating)
         ? std::clamp(100.0 * static_cast<double>(act_gen) / static_cast<double>(act_max), 0.0, 100.0)
         : 0.0;
@@ -494,6 +520,9 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         if (st == ModelRunState::Generating) {
             st_dot = std::string(pal.fg_acc) + "\xe2\x97\x8f ";
             st_txt = "Generating \xc2\xb7 " + fmt_fixed(gen_pct, 0) + "%";
+        } else if (st == ModelRunState::Loading) {
+            st_dot = std::string(pal.fg_warn) + "\xe2\x97\x8f ";
+            st_txt = snap_swap_target.empty() ? "Loading model..." : ("Swapping -> " + truncate_ascii(snap_swap_target, 20));
         } else if (st == ModelRunState::Reading) {
             st_dot = std::string(pal.fg_acc2) + "\xe2\x97\x8f ";
             st_txt = "Reading prompt";
@@ -513,8 +542,8 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
             glyph + " " + pal.bold + pal.fg_acc + "IEARC" + pal.reset + " " +
             pal.fg_main + view_name + "  " +
             pal.fg_dim + "http://" + telemetry_.host + ":" + std::to_string(telemetry_.port) + "  " +
-            pal.fg_main + truncate_ascii(telemetry_.model_id, 22) + " " +
-            pal.fg_dim + fmt_k(telemetry_.max_seq_len) + "  " +
+            pal.fg_main + truncate_ascii(snap_model_id, 22) + " " +
+            pal.fg_dim + fmt_k(max_seq) + "  " +
             st_dot + pal.fg_main + st_txt + pal.reset;
         const std::string badge = frozen_
             ? (std::string(pal.fg_warn) + "[PAUSED]" + pal.reset)
@@ -541,7 +570,8 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         // ===== VIEW 1: STRATA-STYLE OVERVIEW =====
         auto st_lbl = [&](ModelRunState target, const char* name) {
             if (st == target) {
-                const char* col = (target == ModelRunState::Error) ? pal.fg_err : pal.fg_acc;
+                const char* col = (target == ModelRunState::Error) ? pal.fg_err :
+                                  (target == ModelRunState::Loading) ? pal.fg_warn : pal.fg_acc;
                 return std::string(pal.bold) + col + "[" + name + "]" + pal.reset;
             }
             return std::string(pal.fg_dim) + name + pal.reset;
@@ -549,6 +579,7 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         const std::string st_left =
             std::string(pal.fg_acc) + "Model state" + pal.reset + "   " +
             st_lbl(ModelRunState::Idle, "Idle") + "   " +
+            st_lbl(ModelRunState::Loading, "Loading") + "   " +
             st_lbl(ModelRunState::Reading, "Reading") + "   " +
             st_lbl(ModelRunState::Generating, "Generating") + "   " +
             st_lbl(ModelRunState::Error, "Error");
@@ -578,7 +609,7 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         const double vram_used_gb = static_cast<double>(mem.device_bytes) / (1024.0 * 1024.0 * 1024.0);
         const double vram_cap_gb = std::max(0.1, static_cast<double>(telemetry_.global_mem_bytes) / (1024.0 * 1024.0 * 1024.0));
         const double vram_frac = vram_used_gb / vram_cap_gb;
-        const std::size_t gpu_layers = telemetry_.n_layers - telemetry_.mmap_moe_layers;
+        const std::size_t gpu_layers = (snap_n_layers >= snap_mmap_layers) ? (snap_n_layers - snap_mmap_layers) : 0;
 
         const double ram_used_gb = static_cast<double>(ram_used_bytes_) / (1024.0 * 1024.0 * 1024.0);
         const double ram_tot_gb = std::max(0.1, static_cast<double>(ram_total_bytes_) / (1024.0 * 1024.0 * 1024.0));
@@ -607,7 +638,7 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
             build_card(
                 "VRAM (USM)",
                 fmt_fixed(vram_used_gb, 2) + " / " + fmt_fixed(vram_cap_gb, 1) + " GiB",
-                std::to_string(gpu_layers) + "/" + std::to_string(telemetry_.n_layers) + " layers GPU",
+                std::to_string(gpu_layers) + "/" + std::to_string(snap_n_layers) + " layers GPU",
                 make_bar(vram_frac, inner_g, (vram_frac > 0.93 ? pal.fg_warn : pal.fg_acc), pal.fg_trk),
                 card_w, pal),
             build_card(
@@ -658,8 +689,8 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         const std::size_t right_w = (W > left_w + 3) ? (W - left_w - 3) : 40;
 
         const double ctx_frac = static_cast<double>(cur_seq) / static_cast<double>(max_seq);
-        const double dev_w_gb = static_cast<double>(telemetry_.device_weight_bytes) / (1024.0 * 1024.0 * 1024.0);
-        const double tot_w_gb = std::max(0.01, static_cast<double>(telemetry_.total_weight_bytes) / (1024.0 * 1024.0 * 1024.0));
+        const double dev_w_gb = static_cast<double>(snap_dev_w) / (1024.0 * 1024.0 * 1024.0);
+        const double tot_w_gb = std::max(0.01, static_cast<double>(snap_tot_w) / (1024.0 * 1024.0 * 1024.0));
         const double w_frac = dev_w_gb / tot_w_gb;
 
         std::vector<std::string> left_col(7);
@@ -765,26 +796,26 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         kv_row("USM Device / Peak", format_bytes(mem.device_bytes) + " / " + format_bytes(mem.peak_total_bytes));
         emit_line("");
         emit_line(std::string(pal.bold) + pal.fg_acc + "Model & Memory Placement" + pal.reset);
-        kv_row("Model ID", telemetry_.model_id + " (" + telemetry_.architecture + ")");
-        kv_row("Name", telemetry_.model_name);
+        kv_row("Model ID", snap_model_id + " (" + snap_arch + ")");
+        kv_row("Name", snap_model_name);
         kv_row("Topology",
-               std::to_string(telemetry_.n_layers) + " layers, hidden=" + std::to_string(telemetry_.hidden_size) +
-               (telemetry_.expert_count > 0
-                    ? (", MoE " + std::to_string(telemetry_.expert_count) + "x" + std::to_string(telemetry_.expert_used_count))
+               std::to_string(snap_n_layers) + " layers, hidden=" + std::to_string(snap_hidden) +
+               (snap_exp > 0
+                    ? (", MoE " + std::to_string(snap_exp) + "x" + std::to_string(snap_exp_used))
                     : ", dense"));
         kv_row("Weights (Device/mmap)",
-               format_bytes(telemetry_.device_weight_bytes) + " GPU + " +
-               format_bytes(telemetry_.mmap_weight_bytes) + " mmap (" +
-               std::to_string(telemetry_.n_layers - telemetry_.mmap_moe_layers) + "/" +
-               std::to_string(telemetry_.n_layers) + " GPU layers)");
-        kv_row("Active Weights / tok", format_bytes(telemetry_.active_weight_bytes));
-        kv_row("Context / Max Output", fmt_commas(telemetry_.max_seq_len) + " / " + fmt_commas(telemetry_.default_max_tokens));
+               format_bytes(snap_dev_w) + " GPU + " +
+               format_bytes(snap_mmap_w) + " mmap (" +
+               std::to_string(snap_n_layers >= snap_mmap_layers ? (snap_n_layers - snap_mmap_layers) : 0) + "/" +
+               std::to_string(snap_n_layers) + " GPU layers)");
+        kv_row("Active Weights / tok", format_bytes(snap_act_w));
+        kv_row("Context / Max Output", fmt_commas(max_seq) + " / " + fmt_commas(telemetry_.default_max_tokens));
         kv_row("Features",
                std::string("PrefixCache=") + (telemetry_.prefix_cache_enabled ? "ON" : "OFF") +
                "  Speculative=" + (telemetry_.speculative_enabled ? "ON" : "OFF") +
                "  Thinking=" + (telemetry_.thinking_enabled ? "ON" : "OFF") +
-               "  PLE=" + (telemetry_.ple_enabled ? "ON" : "OFF") +
-               "  Vision=" + (telemetry_.vision_enabled ? "ON" : "OFF"));
+               "  PLE=" + (snap_ple ? "ON" : "OFF") +
+               "  Vision=" + (snap_vision ? "ON" : "OFF"));
     } else {
         // ===== VIEW 4: LIVE LOGS =====
         emit_line(std::string(pal.bold) + pal.fg_acc + "Live Engine Logs" + pal.reset +

@@ -36,6 +36,8 @@ A minimal, modular, high-performance **C++20 / SYCL (Intel oneAPI)** LLM inferen
   - Incremental parser separating `content`, `reasoning_content` (`<think>...</think>`), and XML `<tool_call>` function calls.
   - **GPU `PrefixStateCache`** (snapshots KV + DeltaNet + PLE + QSA states for instant multi-turn coding agent prefills).
   - **Lossless N-Gram Prompt-Lookup Speculative Decoding** with full recurrent/PLE checkpoint rollback.
+  - **Automatic On-Demand Model Hot-Swap (`--models-dir`)**: Switching models in OpenCode or Pi automatically unloads VRAM cleanly (`0 B` leak), reloads the requested `.q4arc` (auto-mounting Qwen 4 PLE & Vision if present), pulses SSE `: keepalive` to prevent client timeouts, and updates the TUI live.
+  - **Strata-Style Real-Time Console TUI (`--tui`)**: Live speed/BW/VRAM/TTFT/CPU/RAM/Speculative/Cache sparklines, `Recent requests` table, 4 views (`1-4`), `Space` freeze, `t` theme toggle (`Strata Lime` / `Arc Cyan`), and `q` graceful quit.
   - Cooperative client disconnect / abort detection.
 
 ---

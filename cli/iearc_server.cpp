@@ -44,6 +44,8 @@ void print_usage() {
         << "  --no-speculative        Disable N-Gram prompt-lookup speculative decoding\n"
         << "  --tui                   Enable Strata-style real-time live console TUI dashboard\n"
         << "  --no-tui                Disable live console TUI (standard log output)\n"
+        << "  --models-dir <dir>      Directory scanned for automatic on-demand model hot-swap\n"
+        << "  --no-auto-swap          Disable automatic model hot-swap when client changes 'model'\n"
         << "  --ple-gguf <file>       Optional Qwen4 PLE sidecar GGUF (zero-VRAM mmap)\n"
         << "  --mmproj <file>         Optional Vision projector GGUF (mmproj-F16.gguf)\n";
 }
@@ -118,6 +120,10 @@ int main(int argc, char** argv) {
             cfg.enable_tui = true;
         } else if (arg == "--no-tui") {
             cfg.enable_tui = false;
+        } else if (arg == "--models-dir") {
+            cfg.models_dir = next_val();
+        } else if (arg == "--no-auto-swap") {
+            cfg.auto_swap_models = false;
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
             print_usage();
@@ -131,33 +137,16 @@ int main(int argc, char** argv) {
     }
 
     try {
+        cfg.initial_model_path = model_path;
+        cfg.ple_gguf_path = ple_gguf_path;
+        cfg.mmproj_path = mmproj_path;
+        cfg.prefill_chunk = prefill_chunk;
+
         iearc::server::print_startup_banner(cfg.host, cfg.port, cfg.model_id, cfg.enable_tui);
         iearc::DeviceContext ctx(/*enable_profiling=*/false, /*prefer_level_zero=*/true);
         iearc::MemoryTracker tracker(ctx.info().global_mem_size);
 
-        auto file = iearc::Q4ArcFile::open(model_path);
-        auto tokenizer = iearc::BpeTokenizer::from_q4arc(file);
-        // Compute exact WDDM USM Device headroom from actual model KV/QSA/SSM/Spec/Vision sizes
-        // (+ 450 MiB safety margin for activation scratch + Level Zero driver/OS residency)
-        // so maximum MoE layers stay resident on GPU without approaching the 16.39 GiB cap!
-        const auto pre_cfg = iearc::Qwen35Model::parse_config(file);
-        const auto state_cfg = pre_cfg.to_state_config(cfg.max_seq_len);
-        const std::uint64_t state_bytes =
-            state_cfg.estimate_state_bytes() * (cfg.enable_prefix_cache ? 2ULL : 1ULL);
-        const std::uint64_t spec_bytes =
-            cfg.enable_speculative ? state_cfg.estimate_spec_checkpoint_bytes(4) : 0ULL;
-        const std::uint64_t vision_bytes = mmproj_path.empty() ? 0ULL : (200ULL * 1024ULL * 1024ULL);
-        const std::uint64_t safety_margin = 450ULL * 1024ULL * 1024ULL;
-        const std::uint64_t headroom_bytes = state_bytes + spec_bytes + vision_bytes + safety_margin;
-        iearc::Qwen35Model model(
-            ctx, file, prefill_chunk, iearc::AllocKind::Device, &tracker, ple_gguf_path, headroom_bytes);
-        iearc::vision::QwenVisionEncoder vision_enc;
-        if (!mmproj_path.empty()) {
-            vision_enc = iearc::vision::QwenVisionEncoder::load_gguf(ctx, mmproj_path, &tracker);
-        }
-
-        iearc::server::LocalOpenAIServer server(
-            ctx, model, tokenizer, tracker, cfg, vision_enc.is_loaded() ? &vision_enc : nullptr);
+        iearc::server::LocalOpenAIServer server(ctx, tracker, cfg);
         server.run(g_stop);
         return 0;
     } catch (const std::exception& e) {

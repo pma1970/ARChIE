@@ -36,6 +36,8 @@ Un inference engine LLM minimale, modulare e ad alte prestazioni scritto da zero
   - Parser incrementale per separare `content`, `reasoning_content` (`<think>...</think>`) e chiamate tool XML `<tool_call>`.
   - **`PrefixStateCache` su GPU** (salva snapshot di KV + DeltaNet + PLE + QSA per azzerare il prefill multi-turno nei coding agent).
   - **Speculative Decoding lossless N-Gram prompt-lookup** con rollback completo degli stati ricorrenti e PLE.
+  - **Cambio Modello Automatico / Hot-Swap (`--models-dir`)**: selezionando un modello diverso su OpenCode o Pi il server libera la VRAM in sicurezza (`0 B` leak), carica automaticamente il nuovo `.q4arc` (montando anche PLE e Vision per Qwen 4), invia `: keepalive` SSE per evitare timeout e aggiorna la TUI in diretta.
+  - **Live TUI Dashboard in console stile Strata (`--tui`)**: sparkline e barre in tempo reale (Speed, Memory BW, VRAM USM, TTFT, CPU, System RAM, Speculative, Prefix Cache), tabella `Recent requests`, 4 viste (`1-4`), `Space` freeze, `t` cambio tema (`Strata Lime` / `Arc Cyan`) e `q` uscita pulita.
   - Gestione cooperativa della disconnessione client / abort dello stream.
 
 ---

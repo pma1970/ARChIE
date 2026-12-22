@@ -5,6 +5,7 @@
 #include "model/gemma4_mtp.hpp"
 #include "model/q4arc_loader.hpp"
 #include "model/qwen35_model.hpp"
+#include "model/qwen4_mtp.hpp"
 #include "model/tokenizer.hpp"
 #include "runtime/kv_state.hpp"
 #include "runtime/speculative.hpp"
@@ -28,7 +29,7 @@ struct ServerConfig {
     std::string models_dir;       // Auto-derived from initial_model_path parent if empty
     std::string ple_gguf_path;    // Optional Qwen4 PLE sidecar GGUF
     std::string mmproj_path;      // Optional Qwen4 Vision mmproj-F16 GGUF
-    std::string mtp_gguf_path;    // Optional Gemma 4 MTP Assistant GGUF (auto-detected if present)
+    std::string mtp_gguf_path;    // Optional Gemma 4 MTP (.gguf) or Qwen 4 MTP (.q4mtp) (auto-detected if present)
     std::size_t mtp_max_draft = 4;
     std::size_t max_seq_len = 16384;
     std::size_t prefill_chunk = 256;
@@ -92,6 +93,7 @@ private:
     std::unique_ptr<Qwen35Model> model_;
     std::unique_ptr<vision::QwenVisionEncoder> vision_encoder_;
     std::unique_ptr<Gemma4MtpDrafter> mtp_drafter_;
+    std::unique_ptr<Qwen4MtpDrafter> qwen4_mtp_drafter_;
     std::unique_ptr<HybridSequenceState> state_;
     std::unique_ptr<PrefixStateCache> prefix_cache_;
     std::unique_ptr<SpecCheckpointBuffer> spec_ckpt_;

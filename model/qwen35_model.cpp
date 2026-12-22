@@ -951,17 +951,18 @@ Qwen35Model::Qwen35Model(
         }
 
         if (has_mmap_moe_ && allow_gpu_cache && per_exp_bytes > 0) {
-            // Reserve staging buffer + 256 MiB WDDM headroom so USM Peak never crosses the WDDM paging cliff!
+            // Reserve staging buffer + 96 MiB WDDM headroom so USM Peak never crosses the WDDM paging cliff!
             const std::uint64_t staging_and_slack =
                 GpuExpertCache::kStagingSlots * per_exp_bytes + (96ULL * 1024ULL * 1024ULL);
             const std::uint64_t rem_vram = (device_weight_budget_ > device_weight_bytes_ + staging_and_slack)
                 ? (device_weight_budget_ - device_weight_bytes_ - staging_and_slack) : 0ULL;
-            const std::size_t max_spilled_exps = mmap_moe_layers_ * cfg_.expert_count;
+            const std::size_t cache_layers = cfg_.n_layers + (cfg_.is_qwen4() ? 1u : 0u);
+            const std::size_t max_spilled_exps = (mmap_moe_layers_ + (cfg_.is_qwen4() ? 1u : 0u)) * cfg_.expert_count;
             const std::size_t cache_slots = std::min<std::size_t>(
                 {static_cast<std::size_t>(rem_vram / per_exp_bytes), max_spilled_exps, std::size_t{512}});
             if (cache_slots >= cfg_.expert_count) {
                 gpu_expert_cache_.init(
-                    ctx_, common_moe_dtype, cfg_.n_layers, cfg_.expert_count,
+                    ctx_, common_moe_dtype, cache_layers, cfg_.expert_count,
                     cfg_.hidden_size, cfg_.expert_ffn_size, cache_slots,
                     max_prefill_chunk_ * cfg_.expert_used_count, tracker);
                 device_weight_bytes_ += gpu_expert_cache_.pool_bytes();
@@ -1502,7 +1503,7 @@ void Qwen35Model::forward_chunk(
                 moe_router_logits_.as<float>());
 
             if (!lw.moe_mmap_backed) {
-                if (M >= 8 && cfg_.expert_count <= 2048) {
+                if (M >= 4 && cfg_.expert_count <= 2048) {
                     kernels::moe_group_tokens_by_expert(
                         q, moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count,
                         cfg_.expert_count, moe_grouped_scratch_);
@@ -1534,7 +1535,7 @@ void Qwen35Model::forward_chunk(
                 const auto prep = gpu_expert_cache_.prepare_layer(
                     q, l, lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps,
                     moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count);
-                if (M >= 8 && prep.effective_n_experts <= 2048) {
+                if (M >= 4 && prep.effective_n_experts <= 2048) {
                     kernels::moe_group_tokens_by_expert(
                         q, prep.slot_ids, M, cfg_.expert_used_count,
                         prep.effective_n_experts, moe_grouped_scratch_);
@@ -1969,7 +1970,7 @@ void Qwen35Model::forward_chunk_gemma4(
             kernels::rmsnorm_f32(q, gemma_res, lw.pre_ffw_norm_2.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
 
             if (!lw.moe_mmap_backed) {
-                if (M >= 8 && cfg_.expert_count <= 2048) {
+                if (M >= 4 && cfg_.expert_count <= 2048) {
                     kernels::moe_group_tokens_by_expert(
                         q, moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count,
                         cfg_.expert_count, moe_grouped_scratch_);
@@ -1998,7 +1999,7 @@ void Qwen35Model::forward_chunk_gemma4(
                 const auto prep = gpu_expert_cache_.prepare_layer(
                     q, l, lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps,
                     moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count);
-                if (M >= 8 && prep.effective_n_experts <= 2048) {
+                if (M >= 4 && prep.effective_n_experts <= 2048) {
                     kernels::moe_group_tokens_by_expert(
                         q, prep.slot_ids, M, cfg_.expert_used_count,
                         prep.effective_n_experts, moe_grouped_scratch_);
@@ -2183,7 +2184,11 @@ const float* Qwen35Model::forward(
     while (offset < n_tokens) {
         const std::size_t chunk = std::min(max_prefill_chunk_, n_tokens - offset);
         const bool is_last = (offset + chunk == n_tokens);
+        const std::size_t chunk_start_pos = state.seq_len();
         forward_chunk(token_ids + offset, chunk, state, compute_logits && is_last, false, nullptr);
+        if (qwen4_chunk_cb_ && cfg_.is_qwen4()) {
+            qwen4_chunk_cb_(token_ids + offset, chunk, chunk_start_pos, res_hc_buf_.as<float>());
+        }
         offset += chunk;
         if (!is_last) {
             // Sync before reusing tok_ids_buf_/pos_buf_/embd_host_buf_ for next prefill chunk
@@ -2315,6 +2320,21 @@ const float* Qwen35Model::forward_multimodal(
         }
     }
     return logits_buf_.as<float>();
+}
+
+void Qwen35Model::embed_tokens_f32(const std::int32_t* token_ids, std::size_t M, float* dst_dev) {
+    if (M == 0) return;
+    sycl::queue& q = ctx_.queue();
+    const std::size_t H = cfg_.hidden_size;
+    if (token_embd_mmap_) {
+        float* host_x = embd_host_buf_.as<float>();
+        embedding_lookup_mmap_cpu(token_ids, token_embd_, host_x, M, H);
+        q.memcpy(dst_dev, host_x, M * H * sizeof(float));
+    } else {
+        auto* tok_ptr = tok_ids_buf_.as<std::int32_t>();
+        for (std::size_t t = 0; t < M; ++t) tok_ptr[t] = token_ids[t];
+        embedding_lookup_f32(q, tok_ptr, token_embd_, dst_dev, M, H);
+    }
 }
 
 void Qwen35Model::embed_single_token_scaled(std::int32_t token_id, float scale, float* dst_dev) {

@@ -4,6 +4,7 @@
 #include "model/gemma4_mtp.hpp"
 #include "model/q4arc_loader.hpp"
 #include "model/qwen35_model.hpp"
+#include "model/qwen4_mtp.hpp"
 #include "model/tokenizer.hpp"
 #include "runtime/kv_state.hpp"
 #include "runtime/sampler.hpp"
@@ -164,12 +165,18 @@ int main(int argc, char** argv) {
         auto tokenizer = iearc::BpeTokenizer::from_q4arc(file);
         const auto pre_cfg = iearc::Qwen35Model::parse_config(file);
         const auto pre_state_cfg = pre_cfg.to_state_config(max_seq);
-        const std::size_t max_ckpt_draft = iearc::Qwen35Model::kMaxVerifyTokens - 1;
+        const std::size_t max_ckpt_draft = std::min<std::size_t>(
+            std::max<std::size_t>(mtp_max_draft, 4u), iearc::Qwen35Model::kMaxVerifyTokens - 1);
+        const std::uint64_t mtp_reserve = mtp_path.empty()
+            ? 0ULL
+            : (pre_cfg.is_qwen4()
+                   ? iearc::Qwen4MtpDrafter::estimate_vram_bytes(max_seq)
+                   : (320ULL * 1024ULL * 1024ULL));
         const std::uint64_t cli_headroom =
             pre_state_cfg.estimate_state_bytes() +
             (enable_speculative ? pre_state_cfg.estimate_spec_checkpoint_bytes(max_ckpt_draft) : 0ULL) +
             (mmproj_path.empty() ? 0ULL : (200ULL * 1024ULL * 1024ULL)) +
-            (mtp_path.empty() ? 0ULL : (320ULL * 1024ULL * 1024ULL)) +
+            mtp_reserve +
             (450ULL * 1024ULL * 1024ULL);
         iearc::Qwen35Model model(ctx, file, prefill_chunk, weight_kind, &tracker, ple_gguf_path, cli_headroom);
         iearc::vision::QwenVisionEncoder vision_enc;
@@ -177,8 +184,17 @@ int main(int argc, char** argv) {
             vision_enc = iearc::vision::QwenVisionEncoder::load_gguf(ctx, mmproj_path, &tracker);
         }
         iearc::Gemma4MtpDrafter mtp_drafter;
+        iearc::Qwen4MtpDrafter qwen4_mtp;
         if (!mtp_path.empty()) {
-            mtp_drafter = iearc::Gemma4MtpDrafter::load_gguf(ctx, mtp_path, &tracker);
+            if (model.config().is_qwen4()) {
+                qwen4_mtp = iearc::Qwen4MtpDrafter::load_q4mtp(ctx, mtp_path, model, max_seq, &tracker);
+                model.set_qwen4_chunk_callback(
+                    [&model, &qwen4_mtp](const std::int32_t* toks, std::size_t M, std::size_t pos, const float* h_dev) {
+                        qwen4_mtp.process_target_chunk(model, toks, M, pos, h_dev);
+                    });
+            } else {
+                mtp_drafter = iearc::Gemma4MtpDrafter::load_gguf(ctx, mtp_path, &tracker);
+            }
         }
 
         const auto state_cfg = model.config().to_state_config(max_seq);
@@ -330,11 +346,18 @@ int main(int argc, char** argv) {
                 const std::size_t remaining_budget = std::min<std::size_t>(
                     static_cast<std::size_t>(max_tokens) - generated.size() - 1,
                     (max_seq > state.seq_len() + 1) ? (max_seq - state.seq_len() - 1) : 0);
+                const bool use_q4_mtp = !has_vision && qwen4_mtp.is_loaded() &&
+                                        model.config().is_qwen4() && (qwen4_mtp.seq_len() == state.seq_len());
                 if (mtp_drafter.is_loaded() && model.config().is_gemma4()) {
                     const std::size_t k_draft = std::min(mtp_max_draft, remaining_budget);
                     mtp_drafter.draft(
                         model, state, next_tok, model.last_hidden_device(last_hidden_row),
                         k_draft, draft_toks, tokenizer.eos_token_id(), tokenizer.eot_token_id());
+                } else if (use_q4_mtp) {
+                    const std::size_t k_draft = std::min(mtp_max_draft, remaining_budget);
+                    qwen4_mtp.draft(
+                        model, next_tok, k_draft, draft_toks,
+                        tokenizer.eos_token_id(), tokenizer.eot_token_id());
                 } else {
                     drafter.draft(recent, draft_toks);
                 }
@@ -400,6 +423,10 @@ int main(int argc, char** argv) {
                                 ctx.queue(), n_accepted, state, start_seq + n_accepted + 1);
                             ctx.sync();
                         }
+                        if (use_q4_mtp) {
+                            qwen4_mtp.on_verify_accept(
+                                model, draft_toks.data(), n_accepted, start_seq, model.qwen4_res_hc_device());
+                        }
 
                         last_hidden_row = n_accepted;
                         next_tok = bonus_tok;
@@ -454,7 +481,8 @@ int main(int argc, char** argv) {
                   << " | Shared=" << iearc::format_bytes(mem.shared_bytes)
                   << " | Peak=" << iearc::format_bytes(mem.peak_total_bytes) << "\n";
         if (enable_speculative) {
-            std::cout << (mtp_drafter.is_loaded() ? "  Speculative MTP    : " : "  Speculative N-Gram : ")
+            const bool any_mtp = mtp_drafter.is_loaded() || qwen4_mtp.is_loaded();
+            std::cout << (any_mtp ? "  Speculative MTP    : " : "  Speculative N-Gram : ")
                       << "verify_steps=" << spec_stats.verify_steps
                       << " | accepted=" << spec_stats.accepted_tokens << "/" << spec_stats.drafted_tokens
                       << " (" << std::setprecision(1) << (spec_stats.acceptance_rate() * 100.0) << "%)"

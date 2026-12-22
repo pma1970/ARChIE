@@ -62,6 +62,7 @@ add_library(iearc_model STATIC
     model/tokenizer.cpp
     model/qwen35_model.cpp
     model/gemma4_mtp.cpp
+    model/qwen4_mtp.cpp
 )
 target_include_directories(iearc_model PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(iearc_model PUBLIC iearc_core iearc_kernels iearc_runtime)

@@ -580,6 +580,7 @@ def convert_gguf_to_q4arc(
     include_tokenizer: bool = True,
     max_layers: int | None = None,
     skip_mtp: bool = False,
+    only_mtp: bool = False,
 ) -> None:
     if not HAS_NUMPY:
         raise RuntimeError(
@@ -642,7 +643,7 @@ def convert_gguf_to_q4arc(
 
         arch = str(meta.get("general.architecture", ""))
         trunk_layers = None
-        if skip_mtp and arch:
+        if (skip_mtp or only_mtp) and arch:
             bc = meta.get(f"{arch}.block_count")
             nextn = meta.get(f"{arch}.nextn_predict_layers", 0)
             if isinstance(bc, int) and isinstance(nextn, int) and nextn > 0:
@@ -651,6 +652,16 @@ def convert_gguf_to_q4arc(
         selected_infos = []
         for info in tensor_infos:
             name = info[1]
+            if only_mtp:
+                if trunk_layers is None:
+                    raise ValueError("--only-mtp requires nextn_predict_layers > 0 in GGUF metadata.")
+                if not name.startswith("blk."):
+                    continue
+                layer_idx = int(name.split(".")[1])
+                if layer_idx < trunk_layers:
+                    continue
+                selected_infos.append(info)
+                continue
             if name.startswith("blk."):
                 layer_idx = int(name.split(".")[1])
                 if max_layers is not None and layer_idx >= max_layers:
@@ -861,6 +872,7 @@ def main() -> int:
     parser.add_argument("--no-tokenizer", action="store_true", help="Do not embed tokenizer blob")
     parser.add_argument("--max-layers", type=int, default=None, help="Keep only first N transformer blocks")
     parser.add_argument("--skip-mtp", action="store_true", help="Skip trailing MTP NextN draft block(s)")
+    parser.add_argument("--only-mtp", action="store_true", help="Extract ONLY trailing MTP NextN draft block(s) into a .q4mtp sidecar")
     parser.add_argument(
         "--generate-test-fixture",
         action="store_true",
@@ -882,6 +894,7 @@ def main() -> int:
         include_tokenizer=not args.no_tokenizer,
         max_layers=args.max_layers,
         skip_mtp=args.skip_mtp,
+        only_mtp=args.only_mtp,
     )
     return 0
 

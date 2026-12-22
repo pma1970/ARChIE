@@ -365,9 +365,11 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
 
     // 1. Release all existing GPU allocations BEFORE allocating the next model (strictly respects 16.39 GiB WDDM cap!)
     ctx_.sync();
+    if (model_) model_->set_qwen4_chunk_callback({});
     spec_ckpt_.reset();
     prefix_cache_.reset();
     state_.reset();
+    qwen4_mtp_drafter_.reset();
     mtp_drafter_.reset();
     vision_encoder_.reset();
     model_.reset();
@@ -385,6 +387,7 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
     std::string effective_ple;
     std::string effective_mmproj;
     std::string effective_mtp;
+    std::string effective_q4_mtp;
     std::error_code ec;
     const std::string user_home = get_env_str("USERPROFILE");
     const fs::path default_q4_dir = user_home.empty()
@@ -429,14 +432,30 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
             }
         }
     }
+    if (pre_cfg.is_qwen4() && cfg_.enable_speculative) {
+        if (!cfg_.mtp_gguf_path.empty() &&
+            to_lower_ascii(fs::path(cfg_.mtp_gguf_path).extension().string()) == ".q4mtp" &&
+            fs::exists(cfg_.mtp_gguf_path, ec)) {
+            effective_q4_mtp = cfg_.mtp_gguf_path;
+        } else {
+            const fs::path mp(model_path);
+            const fs::path sidecar = mp.parent_path() / (mp.stem().string() + ".q4mtp");
+            if (fs::exists(sidecar, ec)) {
+                effective_q4_mtp = sidecar.string();
+            }
+        }
+    }
 
     const std::uint64_t state_bytes =
         state_cfg.estimate_state_bytes() * (cfg_.enable_prefix_cache ? 2ULL : 1ULL);
-    const std::size_t max_ckpt_draft = Qwen35Model::kMaxVerifyTokens - 1;
+    const std::size_t max_ckpt_draft = std::min<std::size_t>(
+        std::max<std::size_t>(cfg_.mtp_max_draft, 4u), Qwen35Model::kMaxVerifyTokens - 1);
     const std::uint64_t spec_bytes =
         cfg_.enable_speculative ? state_cfg.estimate_spec_checkpoint_bytes(max_ckpt_draft) : 0ULL;
     const std::uint64_t vision_bytes = effective_mmproj.empty() ? 0ULL : (200ULL * 1024ULL * 1024ULL);
-    const std::uint64_t mtp_bytes = effective_mtp.empty() ? 0ULL : (320ULL * 1024ULL * 1024ULL);
+    const std::uint64_t mtp_bytes = !effective_mtp.empty()
+        ? (320ULL * 1024ULL * 1024ULL)
+        : (!effective_q4_mtp.empty() ? Qwen4MtpDrafter::estimate_vram_bytes(cfg_.max_seq_len) : 0ULL);
     const std::uint64_t safety_margin = 450ULL * 1024ULL * 1024ULL;
     const std::uint64_t headroom_bytes = state_bytes + spec_bytes + vision_bytes + mtp_bytes + safety_margin;
 
@@ -452,6 +471,11 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
     if (!effective_mtp.empty()) {
         new_mtp = std::make_unique<Gemma4MtpDrafter>(
             Gemma4MtpDrafter::load_gguf(ctx_, effective_mtp, &tracker_));
+    }
+    std::unique_ptr<Qwen4MtpDrafter> new_q4_mtp;
+    if (!effective_q4_mtp.empty()) {
+        new_q4_mtp = std::make_unique<Qwen4MtpDrafter>(
+            Qwen4MtpDrafter::load_q4mtp(ctx_, effective_q4_mtp, *new_model, cfg_.max_seq_len, &tracker_));
     }
 
     auto new_state = std::make_unique<HybridSequenceState>(
@@ -469,9 +493,19 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
     model_ = std::move(new_model);
     vision_encoder_ = std::move(new_vision);
     mtp_drafter_ = std::move(new_mtp);
+    qwen4_mtp_drafter_ = std::move(new_q4_mtp);
     state_ = std::move(new_state);
     prefix_cache_ = std::move(new_prefix);
     spec_ckpt_ = std::move(new_spec);
+
+    if (qwen4_mtp_drafter_ && qwen4_mtp_drafter_->is_loaded()) {
+        Qwen35Model* m_ptr = model_.get();
+        Qwen4MtpDrafter* mtp_ptr = qwen4_mtp_drafter_.get();
+        model_->set_qwen4_chunk_callback(
+            [m_ptr, mtp_ptr](const std::int32_t* toks, std::size_t M, std::size_t pos, const float* h_dev) {
+                mtp_ptr->process_target_chunk(*m_ptr, toks, M, pos, h_dev);
+            });
+    }
 
     cfg_.model_id = model_id;
     current_model_path_ = fs::absolute(fs::path(model_path), ec).string();
@@ -496,7 +530,9 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
         telemetry_.mmap_weight_bytes = model_->mmap_weight_bytes();
         telemetry_.active_weight_bytes = model_->active_weight_bytes();
         telemetry_.vision_enabled = (vision_encoder_ != nullptr && vision_encoder_->is_loaded());
-        telemetry_.mtp_enabled = (mtp_drafter_ != nullptr && mtp_drafter_->is_loaded());
+        telemetry_.mtp_enabled =
+            (mtp_drafter_ != nullptr && mtp_drafter_->is_loaded()) ||
+            (qwen4_mtp_drafter_ != nullptr && qwen4_mtp_drafter_->is_loaded());
         telemetry_.ple_enabled = model_->config().has_ple && !effective_ple.empty();
         telemetry_.swapping_to_model.clear();
     }
@@ -517,6 +553,9 @@ void LocalOpenAIServer::warmup_gpu() {
     ScopedTimer timer("gpu_jit_warmup");
     log_msg(LogLevel::Info, "server", "Running GPU kernel warm-up (prefill + decode) to eliminate cold JIT...");
     state_->clear(ctx_.queue());
+    if (qwen4_mtp_drafter_ && qwen4_mtp_drafter_->is_loaded()) {
+        qwen4_mtp_drafter_->clear(ctx_.queue());
+    }
     const std::int32_t dummy_prefill[2] = {1, 2};
     model_->forward(dummy_prefill, 2, *state_);
     ctx_.sync();
@@ -526,6 +565,11 @@ void LocalOpenAIServer::warmup_gpu() {
     warm_sp.temperature = 0.7f;
     Sampler warm_sampler(warm_sp);
     (void)model_->sample_logits(warm_sampler);
+    if (qwen4_mtp_drafter_ && qwen4_mtp_drafter_->is_loaded()) {
+        std::vector<std::int32_t> wd;
+        qwen4_mtp_drafter_->draft(*model_, 4, 1, wd);
+        qwen4_mtp_drafter_->clear(ctx_.queue());
+    }
     state_->clear(ctx_.queue());
     ctx_.sync();
 
@@ -880,10 +924,16 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 telemetry_.active_max_tokens.store(static_cast<std::size_t>(std::max(1, max_tokens)), std::memory_order_relaxed);
 
                 state_->clear(ctx_.queue());
+                if (qwen4_mtp_drafter_ && qwen4_mtp_drafter_->is_loaded()) {
+                    qwen4_mtp_drafter_->clear(ctx_.queue());
+                }
                 std::size_t cached_prefix = 0;
                 if (cfg_.enable_prefix_cache) {
                     cached_prefix = prefix_cache_->try_restore(ctx_.queue(), prompt_tokens, *state_);
                     if (cached_prefix > 0) {
+                        if (qwen4_mtp_drafter_ && qwen4_mtp_drafter_->is_loaded()) {
+                            (void)qwen4_mtp_drafter_->try_restore_prefix(ctx_.queue(), prompt_tokens, cached_prefix);
+                        }
                         ++metrics_.prefix_cache_hits;
                         telemetry_.prefix_cache_hits.fetch_add(1, std::memory_order_relaxed);
                         telemetry_.prefix_tokens_saved.fetch_add(cached_prefix, std::memory_order_relaxed);
@@ -904,6 +954,9 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                                     sys_toks.data(), sys_toks.size(), *state_, keepalive_and_check, /*compute_logits=*/false);
                                 if (sys_ok != nullptr) {
                                     prefix_cache_->save(ctx_.queue(), sys_toks, *state_);
+                                    if (qwen4_mtp_drafter_ && qwen4_mtp_drafter_->is_loaded()) {
+                                        qwen4_mtp_drafter_->save_prefix(ctx_.queue(), sys_toks);
+                                    }
                                     cached_prefix = sys_toks.size();
                                 } else {
                                     aborted = true;
@@ -1030,6 +1083,9 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const bool use_spec = cfg_.enable_speculative && spec_ckpt_ != nullptr;
                 const bool use_mtp = use_spec && mtp_drafter_ != nullptr &&
                                      mtp_drafter_->is_loaded() && model_->config().is_gemma4();
+                const bool use_q4_mtp = use_spec && !has_vision && qwen4_mtp_drafter_ != nullptr &&
+                                        qwen4_mtp_drafter_->is_loaded() && model_->config().is_qwen4() &&
+                                        (qwen4_mtp_drafter_->seq_len() == state_->seq_len());
                 NGramDrafter drafter(/*max_draft=*/4, /*min_ngram=*/2, /*max_ngram=*/4);
                 SpeculativeStats spec_stats{};
                 std::vector<std::int32_t> draft_toks;
@@ -1140,6 +1196,11 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             mtp_drafter_->draft(
                                 *model_, *state_, next_tok, model_->last_hidden_device(last_hidden_row),
                                 k_draft, draft_toks, tokenizer_->eos_token_id(), tokenizer_->eot_token_id());
+                        } else if (use_q4_mtp && qwen4_mtp_drafter_->seq_len() == state_->seq_len()) {
+                            const std::size_t k_draft = std::min(cfg_.mtp_max_draft, remaining_budget);
+                            qwen4_mtp_drafter_->draft(
+                                *model_, next_tok, k_draft, draft_toks,
+                                tokenizer_->eos_token_id(), tokenizer_->eot_token_id());
                         } else {
                             drafter.draft(recent, draft_toks);
                         }
@@ -1181,6 +1242,10 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                                     spec_ckpt_->restore_step(
                                         ctx_.queue(), n_acc, *state_, start_seq + n_acc + 1);
                                     ctx_.sync();
+                                }
+                                if (use_q4_mtp && qwen4_mtp_drafter_->seq_len() == start_seq) {
+                                    qwen4_mtp_drafter_->on_verify_accept(
+                                        *model_, draft_toks.data(), n_acc, start_seq, model_->qwen4_res_hc_device());
                                 }
                                 last_hidden_row = n_acc;
                                 next_tok = bonus_tok;

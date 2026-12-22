@@ -196,6 +196,23 @@ public:
             : nullptr;
     }
 
+    // Qwen 4 Native MTP (`blk.40`) integration hooks:
+    //   - `qwen4_res_hc_device()` exposes pre-hc_head `[M, hc * hidden]` from the latest forward/verify
+    //   - `set_qwen4_chunk_callback()` notifies Qwen4MtpDrafter after each chunk of `forward()`
+    using Qwen4ChunkHiddenCallback = std::function<void(
+        const std::int32_t* chunk_tokens,
+        std::size_t chunk_M,
+        std::size_t chunk_start_pos,
+        const float* res_hc_dev)>;
+    void set_qwen4_chunk_callback(Qwen4ChunkHiddenCallback cb) { qwen4_chunk_cb_ = std::move(cb); }
+    const float* qwen4_res_hc_device() const noexcept {
+        return res_hc_buf_.valid() ? res_hc_buf_.as<float>() : nullptr;
+    }
+    const TensorView& output_weight() const noexcept { return output_w_; }
+    GpuExpertCache& gpu_expert_cache() noexcept { return gpu_expert_cache_; }
+    const kernels::MoeGroupedScratch& moe_grouped_scratch() const noexcept { return moe_grouped_scratch_; }
+    void embed_tokens_f32(const std::int32_t* token_ids, std::size_t M, float* dst_dev);
+
     // Looks up a single token embedding and scales by `scale` directly into `dst_dev` [hidden_size].
     void embed_single_token_scaled(std::int32_t token_id, float scale, float* dst_dev);
     const float* forward_verify(
@@ -419,6 +436,7 @@ private:
     std::size_t sample_pen_cap_ = 0;
     std::vector<std::uint8_t> sample_seen_host_;
     std::vector<float> logits_host_fallback_;
+    Qwen4ChunkHiddenCallback qwen4_chunk_cb_;
 };
 
 }  // namespace iearc

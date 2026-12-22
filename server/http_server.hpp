@@ -58,6 +58,7 @@ struct ServerMetrics {
     double last_prefill_tps = 0.0;
     double last_decode_tps = 0.0;
     double last_eff_bw_gbs = 0.0;
+    std::string last_error;
 };
 
 struct ModelCatalogEntry {

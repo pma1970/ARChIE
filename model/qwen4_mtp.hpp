@@ -27,9 +27,9 @@ class Qwen4MtpDrafter {
 public:
     Qwen4MtpDrafter() = default;
 
-    // Conservative VRAM estimate (dense weights + 1-layer KV + QSA + scratch) for WDDM headroom budgeting.
+    // Conservative VRAM estimate (dense weights + 64-tok scratch + 1-layer KV + QSA + slack) for WDDM headroom budgeting.
     static std::uint64_t estimate_vram_bytes(std::size_t max_seq_len) noexcept {
-        const std::uint64_t dense_and_scratch = 64ULL * 1024ULL * 1024ULL;
+        const std::uint64_t dense_and_scratch = 116ULL * 1024ULL * 1024ULL;
         const std::uint64_t kv_bytes = static_cast<std::uint64_t>(max_seq_len) * 2ULL * 256ULL * 2ULL * 2ULL;
         const std::uint64_t qsa_bytes = static_cast<std::uint64_t>(max_seq_len) * 128ULL * 2ULL +
                                         static_cast<std::uint64_t>((max_seq_len + 3) / 4) * 128ULL * 2ULL;

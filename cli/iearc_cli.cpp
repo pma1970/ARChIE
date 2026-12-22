@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
             (enable_speculative ? pre_state_cfg.estimate_spec_checkpoint_bytes(max_ckpt_draft) : 0ULL) +
             (mmproj_path.empty() ? 0ULL : (200ULL * 1024ULL * 1024ULL)) +
             mtp_reserve +
-            (450ULL * 1024ULL * 1024ULL);
+            (900ULL * 1024ULL * 1024ULL);
         iearc::Qwen35Model model(ctx, file, prefill_chunk, weight_kind, &tracker, ple_gguf_path, cli_headroom);
         iearc::vision::QwenVisionEncoder vision_enc;
         if (!mmproj_path.empty()) {

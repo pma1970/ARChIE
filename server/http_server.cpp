@@ -456,7 +456,7 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
     const std::uint64_t mtp_bytes = !effective_mtp.empty()
         ? (320ULL * 1024ULL * 1024ULL)
         : (!effective_q4_mtp.empty() ? Qwen4MtpDrafter::estimate_vram_bytes(cfg_.max_seq_len) : 0ULL);
-    const std::uint64_t safety_margin = 450ULL * 1024ULL * 1024ULL;
+    const std::uint64_t safety_margin = 900ULL * 1024ULL * 1024ULL;
     const std::uint64_t headroom_bytes = state_bytes + spec_bytes + vision_bytes + mtp_bytes + safety_margin;
 
     auto new_model = std::make_unique<Qwen35Model>(
@@ -658,14 +658,20 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
             continue;
         }
 
+        bool sse_headers_sent = false;
+        std::string active_comp_id;
+        std::int64_t active_created = 0;
+
         try {
             if (req.method == "OPTIONS") {
                 send_json_response(client, 200, "OK", "{}");
             } else if (req.method == "GET" && req.path == "/health") {
                 const auto mem = tracker_.snapshot();
+                const int st_i = telemetry_.state.load(std::memory_order_relaxed);
+                const char* st_str = (st_i == static_cast<int>(ModelRunState::Error)) ? "error" : "ok";
                 std::ostringstream body;
                 body << std::fixed << std::setprecision(2)
-                     << "{\"status\":\"ok\""
+                     << "{\"status\":" << json::escape_string(st_str)
                      << ",\"device\":" << json::escape_string(ctx_.info().name)
                      << ",\"model\":" << json::escape_string(cfg_.model_id)
                      << ",\"auto_swap\":" << (cfg_.auto_swap_models ? "true" : "false")
@@ -679,6 +685,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                      << ",\"last_eff_bw_gbs\":" << metrics_.last_eff_bw_gbs
                      << ",\"usm_device_bytes\":" << mem.device_bytes
                      << ",\"usm_shared_bytes\":" << mem.shared_bytes
+                     << ",\"last_error\":" << json::escape_string(metrics_.last_error)
                      << "}";
                 send_json_response(client, 200, "OK", body.str());
             } else if (req.method == "GET" && req.path == "/v1/models") {
@@ -709,7 +716,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const json::Value jreq = json::parse(req.body);
 
                 const bool stream = jreq.find("stream") ? jreq.find("stream")->as_bool(false) : false;
-                bool sse_headers_sent = false;
+                active_comp_id = "chatcmpl-iearc-" + std::to_string(metrics_.total_requests);
+                active_created = unix_timestamp();
 
                 // Automatic on-demand hot-swap when OpenCode / Pi requests a different model from models_dir!
                 if (cfg_.auto_swap_models) {
@@ -877,8 +885,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     continue;
                 }
 
-                const std::string comp_id = "chatcmpl-iearc-" + std::to_string(metrics_.total_requests);
-                const std::int64_t created = unix_timestamp();
+                const std::string& comp_id = active_comp_id;
+                const std::int64_t created = active_created;
 
                 // Send SSE headers immediately BEFORE prefill/prefix-cache so HTTP clients never hit headersTimeout!
                 if (stream && !sse_headers_sent) {
@@ -1286,6 +1294,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 metrics_.last_prefill_tps = prefill_tps;
                 metrics_.last_decode_tps = decode_tps;
                 metrics_.last_eff_bw_gbs = eff_bw;
+                metrics_.last_error.clear();
                 if (aborted) {
                     ++metrics_.aborted_requests;
                     telemetry_.aborted_requests.fetch_add(1, std::memory_order_relaxed);
@@ -1376,9 +1385,21 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 send_json_response(client, 404, "Not Found", "{\"error\":{\"message\":\"Not Found\"}}");
             }
         } catch (const std::exception& e) {
+            metrics_.last_error = e.what();
             telemetry_.state.store(static_cast<int>(ModelRunState::Error), std::memory_order_relaxed);
-            const std::string err = "{\"error\":{\"message\":" + json::escape_string(e.what()) + "}}";
-            send_json_response(client, 500, "Internal Server Error", err);
+            telemetry_.update_active_request("Error", 0, 0.0, 0.0, 0.0, 0.0);
+            if (sse_headers_sent) {
+                const std::string notice = std::string("\n\n[IEARC Server Error: ") + e.what() + "]";
+                const std::string delta = "{\"content\":" + json::escape_string(notice) + "}";
+                send_all(client, build_sse_chunk(
+                    active_comp_id.empty() ? "chatcmpl-iearc-err" : active_comp_id,
+                    active_created ? active_created : unix_timestamp(),
+                    cfg_.model_id, delta, "\"stop\""));
+                send_all(client, "data: [DONE]\n\n");
+            } else {
+                const std::string err = "{\"error\":{\"message\":" + json::escape_string(e.what()) + "}}";
+                send_json_response(client, 500, "Internal Server Error", err);
+            }
             log_msg(LogLevel::Error, "server", e.what());
         }
 

@@ -900,7 +900,7 @@ Qwen35Model::Qwen35Model(
                 const std::size_t pref_slots = std::min<std::size_t>(
                     512, std::max<std::size_t>(cfg_.expert_count * 2, 256));
                 const std::uint64_t staging_slack =
-                    GpuExpertCache::kStagingSlots * per_exp_bytes + (96ULL * 1024ULL * 1024ULL);
+                    GpuExpertCache::kStagingSlots * per_exp_bytes + (192ULL * 1024ULL * 1024ULL);
                 const std::uint64_t pref_bytes = pref_slots * per_exp_bytes + staging_slack;
                 const std::uint64_t min_bytes = min_slots * per_exp_bytes + staging_slack;
                 const std::uint64_t avail = (device_weight_budget_ > device_weight_bytes_)
@@ -951,9 +951,9 @@ Qwen35Model::Qwen35Model(
         }
 
         if (has_mmap_moe_ && allow_gpu_cache && per_exp_bytes > 0) {
-            // Reserve staging buffer + 96 MiB WDDM headroom so USM Peak never crosses the WDDM paging cliff!
+            // Reserve staging buffer + 192 MiB for model activation scratch & WDDM headroom so USM Peak stays safe!
             const std::uint64_t staging_and_slack =
-                GpuExpertCache::kStagingSlots * per_exp_bytes + (96ULL * 1024ULL * 1024ULL);
+                GpuExpertCache::kStagingSlots * per_exp_bytes + (192ULL * 1024ULL * 1024ULL);
             const std::uint64_t rem_vram = (device_weight_budget_ > device_weight_bytes_ + staging_and_slack)
                 ? (device_weight_budget_ - device_weight_bytes_ - staging_and_slack) : 0ULL;
             const std::size_t cache_layers = cfg_.n_layers + (cfg_.is_qwen4() ? 1u : 0u);

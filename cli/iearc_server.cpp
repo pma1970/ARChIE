@@ -24,7 +24,7 @@ void handle_signal(int) {
 
 void print_usage() {
     std::cout
-        << "InferenceEngineARC Local OpenAI-Compatible Server (OpenCode & Pi Coding Agent)\n"
+        << "ARChIE — Local OpenAI-Compatible Server (Intel Arc SYCL / OpenCode & Pi)\n"
         << "Usage: iearc_server --model <file.q4arc> [options]\n"
         << "  --host <ip>        Bind address (default: 127.0.0.1)\n"
         << "  --port <port>      Listen port (default: 8080)\n"
@@ -49,7 +49,7 @@ void print_usage() {
         << "  --no-auto-swap          Disable automatic model hot-swap when client changes 'model'\n"
         << "  --ple-gguf <file>       Optional Qwen4 PLE sidecar GGUF (zero-VRAM mmap)\n"
         << "  --mmproj <file>         Optional Vision projector GGUF (mmproj-F16.gguf)\n"
-        << "  --mtp <file>            Optional Gemma 4 MTP Assistant GGUF (auto-detected if present)\n"
+        << "  --mtp <file>            Optional MTP drafter (Gemma 4 .gguf or Qwen 4 .q4mtp; auto-detected)\n"
         << "  --mtp-draft <N>         Max MTP draft tokens per step (1..5, default: 4)\n";
 }
 

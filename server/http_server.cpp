@@ -705,7 +705,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     if (i > 0) body << ",";
                     body << "{\"id\":" << json::escape_string(model_ids[i])
                          << ",\"object\":\"model\",\"created\":" << now_ts
-                         << ",\"owned_by\":\"InferenceEngineARC\"}";
+                         << ",\"owned_by\":\"ARChIE\"}";
                 }
                 body << "]}";
                 send_json_response(client, 200, "OK", body.str());
@@ -1429,7 +1429,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
             telemetry_.state.store(static_cast<int>(ModelRunState::Error), std::memory_order_relaxed);
             telemetry_.update_active_request("Error", 0, 0.0, 0.0, 0.0, 0.0);
             if (sse_headers_sent) {
-                const std::string notice = std::string("\n\n[IEARC Server Error: ") + e.what() + "]";
+                const std::string notice = std::string("\n\n[ARChIE Server Error: ") + e.what() + "]";
                 const std::string delta = "{\"content\":" + json::escape_string(notice) + "}";
                 send_all(client, build_sse_chunk(
                     active_comp_id.empty() ? "chatcmpl-iearc-err" : active_comp_id,

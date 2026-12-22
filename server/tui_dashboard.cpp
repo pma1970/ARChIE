@@ -310,6 +310,9 @@ void print_startup_banner(
     const std::string& model_id,
     bool tui_enabled) {
     enable_ansi_console();
+#ifdef _WIN32
+    SetConsoleTitleA("ARChIE — Intel Arc SYCL Engine");
+#endif
     // Clean geometric Intel Arc emblem (6x5 half-block arch in Cyan -> Intel Blue + Lime core)
     const char* c_sky   = "\x1b[38;2;72;218;255m";
     const char* c_cyan  = "\x1b[38;2;0;199;253m";
@@ -324,14 +327,14 @@ void print_startup_banner(
     std::ostringstream oss;
     oss << "\n"
         << "   " << c_cyan << "\xe2\x96\x84" << c_sky << "\xe2\x96\x88\xe2\x96\x88" << c_cyan << "\xe2\x96\x84" << c_rst << " "
-        << "   " << c_main << "InferenceEngineARC" << c_rst << " " << c_dim << "v1.0" << c_rst
+        << "   " << "\x1b[1m" << c_blue << "ARC" << c_main << "h" << c_cyan << "IE" << c_rst << " " << c_dim << "v1.0" << c_rst
         << "  " << c_cyan << "Intel Arc SYCL / Xe2" << c_rst << "\n"
         << "  " << c_blue << "\xe2\x96\x88" << c_cyan << "\xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88" << c_blue << "\xe2\x96\x88" << c_rst
         << "   " << c_dim << "model " << c_rst << c_lime << model_id << c_rst
         << c_mut << " \xc2\xb7 " << c_dim << "http://" << host << ":" << port << "/v1"
         << c_mut << " \xc2\xb7 " << c_dim << (tui_enabled ? "live TUI enabled" : "--tui for live monitor") << c_rst << "\n"
         << "  " << c_deep << "\xe2\x96\x80" << " " << c_lime << "\xe2\x96\x80\xe2\x96\x80" << " " << c_deep << "\xe2\x96\x80" << c_rst
-        << "   " << c_dim << "ctrl+c quit \xc2\xb7 Qwen 3.5 \xc2\xb7 Qwen 4 (mHC+PLE+QSA) \xc2\xb7 Gemma 4 (SWA+MoE)" << c_rst << "\n"
+        << "   " << c_dim << "ctrl+c quit \xc2\xb7 Qwen 4 (mHC+PLE+MTP) \xc2\xb7 Gemma 4 (SWA+MTP) \xc2\xb7 Qwen3-Coder" << c_rst << "\n"
         << "  " << c_mut << repeat_str("\xe2\x94\x80", 78) << c_rst << "\n";
     std::cout << oss.str() << std::flush;
 }
@@ -573,8 +576,12 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
             "\x1b[38;2;32;128;255m\xe2\x96\x84"
             "\x1b[38;2;0;199;253m\xe2\x96\x80"
             "\x1b[38;2;32;128;255m\xe2\x96\x84\x1b[0m";
+        const std::string brand =
+            std::string(pal.bold) + "\x1b[38;2;32;128;255mARC" +
+            pal.fg_main + "h" +
+            pal.fg_acc + "IE" + pal.reset;
         const std::string left =
-            glyph + " " + pal.bold + pal.fg_acc + "IEARC" + pal.reset + " " +
+            glyph + " " + brand + " " +
             pal.fg_main + view_name + "  " +
             pal.fg_dim + "http://" + telemetry_.host + ":" + std::to_string(telemetry_.port) + "  " +
             pal.fg_main + truncate_ascii(snap_model_id, 22) + " " +
@@ -867,6 +874,7 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         kv_row("Features",
                std::string("PrefixCache=") + (telemetry_.prefix_cache_enabled ? "ON" : "OFF") +
                "  Speculative=" + (telemetry_.speculative_enabled ? "ON" : "OFF") +
+               "  MTP=" + (snap_mtp ? "ON" : "OFF") +
                "  Thinking=" + (telemetry_.thinking_enabled ? "ON" : "OFF") +
                "  PLE=" + (snap_ple ? "ON" : "OFF") +
                "  Vision=" + (snap_vision ? "ON" : "OFF"));

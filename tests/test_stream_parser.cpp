@@ -170,7 +170,17 @@ int main() {
         std::atomic<bool> stop{false};
         iearc::server::TuiDashboard tui(tel, tracker, stop);
         const std::string frame = tui.render_frame(112, 30);
-        REQUIRE(frame.find("IEARC") != std::string::npos, "TUI missing IEARC header");
+        std::string plain;
+        plain.reserve(frame.size());
+        for (std::size_t i = 0; i < frame.size(); ++i) {
+            if (frame[i] == '\x1b' && i + 1 < frame.size() && frame[i + 1] == '[') {
+                i += 2;
+                while (i < frame.size() && frame[i] != 'm' && frame[i] != 'K' && frame[i] != 'H' && frame[i] != 'J') ++i;
+                continue;
+            }
+            plain.push_back(frame[i]);
+        }
+        REQUIRE(plain.find("ARChIE") != std::string::npos, "TUI missing ARChIE header");
         REQUIRE(frame.find("25.4 tok/s") != std::string::npos, "TUI missing live speed");
         REQUIRE(frame.find("Recent requests") != std::string::npos, "TUI missing requests table");
         std::cout << "[PASS] test_tui_dashboard_render\n";

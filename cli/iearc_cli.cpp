@@ -34,7 +34,7 @@ void handle_sigint(int) {
 
 void print_usage() {
     std::cout
-        << "InferenceEngineARC CLI (Intel Arc SYCL / Qwen 3.5 & Qwen 4)\n"
+        << "ARChIE CLI (Intel Arc SYCL / Qwen 4, Gemma 4, Qwen3-Coder, Qwen 3.5)\n"
         << "Usage: iearc_cli --model <file.q4arc> [options]\n"
         << "  --prompt <text>         User prompt (default: coding benchmark prompt)\n"
         << "  --system <text>         System prompt\n"
@@ -49,7 +49,7 @@ void print_usage() {
         << "  --repeat-penalty <f>    Repetition penalty (default: 1.0)\n"
         << "  --seed <N>              RNG seed (default: 42)\n"
         << "  --speculative           Enable lossless N-Gram prompt-lookup speculative decoding\n"
-        << "  --mtp <file.gguf>       Optional Gemma 4 MTP Assistant GGUF (auto-enables MTP speculative decoding)\n"
+        << "  --mtp <file>            Optional MTP drafter (Gemma 4 .gguf or Qwen 4 .q4mtp)\n"
         << "  --mtp-draft <N>         Max MTP draft tokens per step (1..5, default: 4)\n"
         << "  --ple-gguf <file.gguf>  Optional Qwen4 PLE sidecar GGUF (zero-VRAM mmap)\n"
         << "  --mmproj <file.gguf>    Optional Vision projector GGUF (mmproj-F16.gguf)\n"

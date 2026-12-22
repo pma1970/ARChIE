@@ -845,9 +845,74 @@ Qwen35Model::Qwen35Model(
     }
 
     // Pass 2: Load large 3D MoE expert tensors into USM Device up to WDDM budget.
-    // Excess layers stay in zero-copy mmap (0 bytes WDDM residency!) and stage ONLY the
-    // active top-k experts (~4 MiB/tensor) per step into reusable USM Shared buffers!
+    // If all MoE layers fit in VRAM, 100% live statically in USM Device (zero overhead).
+    // Otherwise, reserve a Strata-style Dynamic GPU Expert Cache (O(1) LRU USM Device pool)
+    // so ALL remaining mmap-backed layers execute 100% on GPU (including XMX/DPAS prefill!).
     if (cfg_.is_moe()) {
+        std::uint64_t total_all_moe_bytes = 0;
+        DType common_moe_dtype = DType::F32;
+        bool homogeneous_q4_moe = true;
+        for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const auto& mg = file.mmap_tensor(p + "ffn_gate_exps.weight");
+            const auto& mu = file.mmap_tensor(p + "ffn_up_exps.weight");
+            const auto& md = file.mmap_tensor(p + "ffn_down_exps.weight");
+            total_all_moe_bytes += mg.byte_size + mu.byte_size + md.byte_size;
+            if (!is_q4_dtype(mg.dtype) || mg.dtype != mu.dtype || mg.dtype != md.dtype) {
+                homogeneous_q4_moe = false;
+            } else if (l == 0) {
+                common_moe_dtype = mg.dtype;
+            } else if (mg.dtype != common_moe_dtype) {
+                homogeneous_q4_moe = false;
+            }
+        }
+
+        bool no_cache_flag = false;
+#ifdef _WIN32
+        {
+            char* ev = nullptr;
+            std::size_t ev_len = 0;
+            if (_dupenv_s(&ev, &ev_len, "IEARC_NO_EXPERT_CACHE") == 0 && ev != nullptr) {
+                no_cache_flag = (ev[0] == '1');
+                std::free(ev);
+            }
+        }
+#else
+        if (const char* ev = std::getenv("IEARC_NO_EXPERT_CACHE"); ev != nullptr && ev[0] == '1') {
+            no_cache_flag = true;
+        }
+#endif
+        const bool allow_gpu_cache =
+            !no_cache_flag &&
+            homogeneous_q4_moe &&
+            weight_alloc_kind == AllocKind::Device;
+
+        const bool will_spill =
+            (device_weight_budget_ > 0 && device_weight_bytes_ + total_all_moe_bytes > device_weight_budget_);
+
+        std::uint64_t static_moe_budget = device_weight_budget_;
+        std::uint64_t per_exp_bytes = 0;
+        if (will_spill && allow_gpu_cache) {
+            per_exp_bytes = GpuExpertCache::expert_bytes_for(
+                common_moe_dtype, cfg_.hidden_size, cfg_.expert_ffn_size);
+            if (per_exp_bytes > 0) {
+                const std::size_t min_slots = cfg_.expert_count;
+                const std::size_t pref_slots = std::min<std::size_t>(
+                    512, std::max<std::size_t>(cfg_.expert_count * 2, 256));
+                const std::uint64_t staging_slack =
+                    GpuExpertCache::kStagingSlots * per_exp_bytes + (96ULL * 1024ULL * 1024ULL);
+                const std::uint64_t pref_bytes = pref_slots * per_exp_bytes + staging_slack;
+                const std::uint64_t min_bytes = min_slots * per_exp_bytes + staging_slack;
+                const std::uint64_t avail = (device_weight_budget_ > device_weight_bytes_)
+                    ? (device_weight_budget_ - device_weight_bytes_) : 0ULL;
+                if (avail >= pref_bytes * 2) {
+                    static_moe_budget = device_weight_budget_ - pref_bytes;
+                } else if (avail >= min_bytes * 2) {
+                    static_moe_budget = device_weight_budget_ - min_bytes;
+                }
+            }
+        }
+
         for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
             LayerWeights& lw = layers_[l];
             const std::string p = "blk." + std::to_string(l) + ".";
@@ -857,7 +922,7 @@ Qwen35Model::Qwen35Model(
             const std::uint64_t layer_moe_bytes = mg.byte_size + mu.byte_size + md.byte_size;
 
             if (device_weight_budget_ == 0 ||
-                device_weight_bytes_ + layer_moe_bytes <= device_weight_budget_) {
+                device_weight_bytes_ + layer_moe_bytes <= static_moe_budget) {
                 load_tensor(file, p + "ffn_gate_exps.weight", lw.ffn_gate_exps, weight_alloc_kind, tracker, true);
                 load_tensor(file, p + "ffn_up_exps.weight", lw.ffn_up_exps, weight_alloc_kind, tracker, true);
                 load_tensor(file, p + "ffn_down_exps.weight", lw.ffn_down_exps, weight_alloc_kind, tracker, true);
@@ -872,8 +937,8 @@ Qwen35Model::Qwen35Model(
                     (layer_moe_bytes * cfg_.expert_used_count) / cfg_.expert_count;
                 has_mmap_moe_ = true;
                 ++mmap_moe_layers_;
-                // Sequentially pre-touch mmap pages into OS RAM cache (~1.5 GiB out of 32 GB RAM)
-                // so first-token inference incurs ZERO NVMe SSD page faults!
+                // Sequentially pre-touch mmap pages into OS RAM cache so first-token inference
+                // incurs ZERO NVMe SSD page faults!
                 volatile std::uint8_t sink = 0;
                 for (const TensorView* tv : {&lw.ffn_gate_exps, &lw.ffn_up_exps, &lw.ffn_down_exps}) {
                     const auto* p8 = static_cast<const std::uint8_t*>(tv->data);
@@ -882,6 +947,24 @@ Qwen35Model::Qwen35Model(
                     }
                 }
                 (void)sink;
+            }
+        }
+
+        if (has_mmap_moe_ && allow_gpu_cache && per_exp_bytes > 0) {
+            // Reserve staging buffer + 256 MiB WDDM headroom so USM Peak never crosses the WDDM paging cliff!
+            const std::uint64_t staging_and_slack =
+                GpuExpertCache::kStagingSlots * per_exp_bytes + (96ULL * 1024ULL * 1024ULL);
+            const std::uint64_t rem_vram = (device_weight_budget_ > device_weight_bytes_ + staging_and_slack)
+                ? (device_weight_budget_ - device_weight_bytes_ - staging_and_slack) : 0ULL;
+            const std::size_t max_spilled_exps = mmap_moe_layers_ * cfg_.expert_count;
+            const std::size_t cache_slots = std::min<std::size_t>(
+                {static_cast<std::size_t>(rem_vram / per_exp_bytes), max_spilled_exps, std::size_t{512}});
+            if (cache_slots >= cfg_.expert_count) {
+                gpu_expert_cache_.init(
+                    ctx_, common_moe_dtype, cfg_.n_layers, cfg_.expert_count,
+                    cfg_.hidden_size, cfg_.expert_ffn_size, cache_slots,
+                    max_prefill_chunk_ * cfg_.expert_used_count, tracker);
+                device_weight_bytes_ += gpu_expert_cache_.pool_bytes();
             }
         }
     }
@@ -937,7 +1020,8 @@ Qwen35Model::Qwen35Model(
             has_mmap_moe_ ? AllocKind::Shared : AllocKind::Device, tracker, "moe_topk_ids");
         moe_topk_weights_ = UsmBuffer::allocate(
             ctx_, M * cfg_.expert_used_count * sizeof(float),
-            has_mmap_moe_ ? AllocKind::Shared : AllocKind::Device, tracker, "moe_topk_w");
+            (has_mmap_moe_ && !gpu_expert_cache_.enabled()) ? AllocKind::Shared : AllocKind::Device,
+            tracker, "moe_topk_w");
         moe_mid_buf_ = UsmBuffer::allocate(
             ctx_, M * cfg_.expert_used_count * cfg_.expert_ffn_size * sizeof(float),
             AllocKind::Device, tracker, "moe_mid");
@@ -945,8 +1029,9 @@ Qwen35Model::Qwen35Model(
             ctx_, M * cfg_.hidden_size * sizeof(float), AllocKind::Device, tracker, "moe_shexp_out");
 
         const std::size_t max_mk = M * cfg_.expert_used_count;
+        const std::size_t max_e = std::max(cfg_.expert_count, gpu_expert_cache_.num_slots());
         const std::size_t max_tiles = std::min(
-            max_mk, cfg_.expert_count + max_mk / kernels::MoeGroupedScratch::kTileT);
+            max_mk, max_e + max_mk / kernels::MoeGroupedScratch::kTileT);
         moe_grp_sorted_mk_ = UsmBuffer::allocate(
             ctx_, max_mk * sizeof(std::int32_t), AllocKind::Device, tracker, "moe_grp_mk");
         moe_grp_tile_exp_ = UsmBuffer::allocate(
@@ -966,7 +1051,7 @@ Qwen35Model::Qwen35Model(
             max_tiles
         };
 
-        if (has_mmap_moe_) {
+        if (has_mmap_moe_ && !gpu_expert_cache_.enabled()) {
             moe_cpu_x_norm_.resize(M * cfg_.hidden_size);
             moe_cpu_out_.resize(M * cfg_.hidden_size);
             moe_cpu_mid_.resize(M * cfg_.expert_used_count * cfg_.expert_ffn_size);
@@ -1044,8 +1129,14 @@ Qwen35Model::Qwen35Model(
         << ", weights=" << format_bytes(weight_bytes_)
         << " [Device=" << format_bytes(device_weight_bytes_)
         << ", mmap=" << format_bytes(mmap_weight_bytes_)
-        << (has_mmap_moe_ ? (" (" + std::to_string(mmap_moe_layers_) + "/" +
-                             std::to_string(cfg_.n_layers) + " MoE layers CPU-mmap)") : "")
+        << (has_mmap_moe_
+                ? (gpu_expert_cache_.enabled()
+                       ? (" (" + std::to_string(mmap_moe_layers_) + "/" + std::to_string(cfg_.n_layers) +
+                          " MoE layers GPU-LRU cached: " + std::to_string(gpu_expert_cache_.num_slots()) +
+                          " slots = " + format_bytes(gpu_expert_cache_.pool_bytes()) + ")")
+                       : (" (" + std::to_string(mmap_moe_layers_) + "/" + std::to_string(cfg_.n_layers) +
+                          " MoE layers CPU-mmap)"))
+                : "")
         << "]"
         << ", active/tok=" << format_bytes(active_weight_bytes_)
         << ") in " << static_cast<int>(timer.elapsed_ms()) << " ms";
@@ -1409,7 +1500,7 @@ void Qwen35Model::forward_chunk(
                 moe_router_logits_.as<float>());
 
             if (!lw.moe_mmap_backed) {
-                if (M >= 8 && cfg_.expert_count <= 512) {
+                if (M >= 8 && cfg_.expert_count <= 2048) {
                     kernels::moe_group_tokens_by_expert(
                         q, moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count,
                         cfg_.expert_count, moe_grouped_scratch_);
@@ -1435,6 +1526,37 @@ void Qwen35Model::forward_chunk(
                         x, M, cfg_.expert_used_count, H, cfg_.expert_ffn_size, is_q4 ? nullptr : x);
                 }
                 if (do_profile) prof_moe_gpu_ms += prof_dt(t_moe0, prof_mark());
+            } else if (gpu_expert_cache_.enabled()) {
+                // Strata-style Dynamic GPU Expert Cache (100% GPU execution, zero CPU compute!)
+                q.wait_and_throw();
+                const auto prep = gpu_expert_cache_.prepare_layer(
+                    q, l, lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps,
+                    moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count);
+                if (M >= 8 && prep.effective_n_experts <= 2048) {
+                    kernels::moe_group_tokens_by_expert(
+                        q, prep.slot_ids, M, cfg_.expert_used_count,
+                        prep.effective_n_experts, moe_grouped_scratch_);
+                    kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, gpu_expert_cache_.gate_view(), gpu_expert_cache_.up_view(),
+                        moe_grouped_scratch_, moe_mid_buf_.as<float>(),
+                        M, cfg_.expert_used_count, prep.effective_n_experts, cfg_.expert_ffn_size, H,
+                        /*use_geglu=*/false);
+                    kernels::moe_grouped_down_scatter_q4_arc_f32(
+                        q, moe_mid_buf_.as<float>(), gpu_expert_cache_.down_view(),
+                        moe_topk_weights_.as<float>(), moe_grouped_scratch_,
+                        x, M, cfg_.expert_used_count, prep.effective_n_experts, H, cfg_.expert_ffn_size,
+                        is_q4 ? nullptr : x);
+                } else {
+                    kernels::moe_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, gpu_expert_cache_.gate_view(), gpu_expert_cache_.up_view(),
+                        prep.slot_ids, moe_mid_buf_.as<float>(),
+                        M, cfg_.expert_used_count, cfg_.expert_ffn_size, H);
+                    kernels::moe_down_accumulate_q4_arc_f32(
+                        q, moe_mid_buf_.as<float>(), gpu_expert_cache_.down_view(),
+                        prep.slot_ids, moe_topk_weights_.as<float>(),
+                        x, M, cfg_.expert_used_count, H, cfg_.expert_ffn_size, is_q4 ? nullptr : x);
+                }
+                if (do_profile) prof_moe_cpu_ms += prof_dt(t_moe0, prof_mark());
             } else {
                 // Zero-copy in-place multi-threaded CPU execution directly on mmap weights!
                 q.memcpy(moe_cpu_x_norm_.data(), x_norm, M * H * sizeof(float));
@@ -1681,8 +1803,13 @@ void Qwen35Model::forward_chunk(
         const double lm_ms = prof_dt(t_lm0, std::chrono::steady_clock::now());
         std::ostringstream ps;
         ps << "M=" << M << " | Attn/SSM=" << prof_attn_ms << "ms | MoE_GPU=" << prof_moe_gpu_ms
-           << "ms | MoE_CPU=" << prof_moe_cpu_ms << "ms | ShExp=" << prof_shexp_ms
-           << "ms | LMHead=" << lm_ms << "ms";
+           << (gpu_expert_cache_.enabled() ? "ms | MoE_Cache=" : "ms | MoE_CPU=") << prof_moe_cpu_ms
+           << "ms | ShExp=" << prof_shexp_ms << "ms | LMHead=" << lm_ms << "ms";
+        if (gpu_expert_cache_.enabled()) {
+            ps << " | CacheHit=" << static_cast<int>(gpu_expert_cache_.hit_rate() * 100.0)
+               << "% (" << gpu_expert_cache_.hits() << "/"
+               << (gpu_expert_cache_.hits() + gpu_expert_cache_.misses()) << ")";
+        }
         log_msg(LogLevel::Info, "profile", ps.str());
     }
 }
@@ -1840,7 +1967,7 @@ void Qwen35Model::forward_chunk_gemma4(
             kernels::rmsnorm_f32(q, gemma_res, lw.pre_ffw_norm_2.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
 
             if (!lw.moe_mmap_backed) {
-                if (M >= 8 && cfg_.expert_count <= 512) {
+                if (M >= 8 && cfg_.expert_count <= 2048) {
                     kernels::moe_group_tokens_by_expert(
                         q, moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count,
                         cfg_.expert_count, moe_grouped_scratch_);
@@ -1862,6 +1989,35 @@ void Qwen35Model::forward_chunk_gemma4(
                     kernels::moe_down_accumulate_q4_arc_f32(
                         q, moe_mid_buf_.as<float>(), lw.ffn_down_exps,
                         moe_topk_ids_.as<std::int32_t>(), moe_topk_weights_.as<float>(),
+                        x, M, cfg_.expert_used_count, H, cfg_.expert_ffn_size, nullptr);
+                }
+            } else if (gpu_expert_cache_.enabled()) {
+                q.wait_and_throw();
+                const auto prep = gpu_expert_cache_.prepare_layer(
+                    q, l, lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps,
+                    moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count);
+                if (M >= 8 && prep.effective_n_experts <= 2048) {
+                    kernels::moe_group_tokens_by_expert(
+                        q, prep.slot_ids, M, cfg_.expert_used_count,
+                        prep.effective_n_experts, moe_grouped_scratch_);
+                    kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, gpu_expert_cache_.gate_view(), gpu_expert_cache_.up_view(),
+                        moe_grouped_scratch_, moe_mid_buf_.as<float>(),
+                        M, cfg_.expert_used_count, prep.effective_n_experts, cfg_.expert_ffn_size, H,
+                        /*use_geglu=*/true);
+                    kernels::moe_grouped_down_scatter_q4_arc_f32(
+                        q, moe_mid_buf_.as<float>(), gpu_expert_cache_.down_view(),
+                        moe_topk_weights_.as<float>(), moe_grouped_scratch_,
+                        x, M, cfg_.expert_used_count, prep.effective_n_experts, H, cfg_.expert_ffn_size,
+                        nullptr);
+                } else {
+                    kernels::moe_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, gpu_expert_cache_.gate_view(), gpu_expert_cache_.up_view(),
+                        prep.slot_ids, moe_mid_buf_.as<float>(),
+                        M, cfg_.expert_used_count, cfg_.expert_ffn_size, H, /*use_geglu=*/true);
+                    kernels::moe_down_accumulate_q4_arc_f32(
+                        q, moe_mid_buf_.as<float>(), gpu_expert_cache_.down_view(),
+                        prep.slot_ids, moe_topk_weights_.as<float>(),
                         x, M, cfg_.expert_used_count, H, cfg_.expert_ffn_size, nullptr);
                 }
             } else {

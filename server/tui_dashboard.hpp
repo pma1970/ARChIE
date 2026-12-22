@@ -59,6 +59,8 @@ struct LiveTelemetry {
     std::size_t expert_count = 0;
     std::size_t expert_used_count = 0;
     std::size_t mmap_moe_layers = 0;
+    std::size_t gpu_expert_cache_slots = 0;
+    std::uint64_t gpu_expert_cache_bytes = 0;
     std::size_t max_seq_len = 16384;
     int default_max_tokens = 16384;
     std::uint64_t total_weight_bytes = 0;
@@ -93,6 +95,8 @@ struct LiveTelemetry {
     std::atomic<std::uint64_t> prefix_tokens_saved{0};
     std::atomic<std::uint64_t> spec_accepted_total{0};
     std::atomic<std::uint64_t> spec_drafted_total{0};
+    std::atomic<std::uint64_t> gpu_expert_cache_hits{0};
+    std::atomic<std::uint64_t> gpu_expert_cache_misses{0};
 
     // Cold history (locked only at request start/end and log append)
     mutable std::mutex history_mu;

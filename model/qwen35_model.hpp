@@ -5,6 +5,7 @@
 #include "core/tensor.hpp"
 #include "kernels/attention_sycl.hpp"
 #include "kernels/moe_q4_sycl.hpp"
+#include "model/gpu_expert_cache.hpp"
 #include "model/ple_sidecar.hpp"
 #include "model/q4arc_loader.hpp"
 #include "runtime/kv_state.hpp"
@@ -138,6 +139,13 @@ public:
     std::uint64_t device_weight_bytes() const noexcept { return device_weight_bytes_; }
     std::uint64_t mmap_weight_bytes() const noexcept { return mmap_weight_bytes_; }
     std::size_t mmap_moe_layers() const noexcept { return mmap_moe_layers_; }
+    std::size_t gpu_expert_cache_slots() const noexcept { return gpu_expert_cache_.num_slots(); }
+    std::uint64_t gpu_expert_cache_bytes() const noexcept { return gpu_expert_cache_.pool_bytes(); }
+    std::size_t gpu_expert_cache_occupied() const noexcept { return gpu_expert_cache_.occupied_slots(); }
+    std::uint64_t gpu_expert_cache_hits() const noexcept { return gpu_expert_cache_.hits(); }
+    std::uint64_t gpu_expert_cache_misses() const noexcept { return gpu_expert_cache_.misses(); }
+    double gpu_expert_cache_hit_rate() const noexcept { return gpu_expert_cache_.hit_rate(); }
+    void reset_gpu_expert_cache_stats() noexcept { gpu_expert_cache_.reset_stats(); }
     std::size_t max_prefill_chunk() const noexcept { return max_prefill_chunk_; }
 
     // Runs a chunked prefill or single-token decode forward pass and computes logits in VRAM
@@ -343,7 +351,9 @@ private:
     UsmBuffer moe_grp_tile_len_;
     UsmBuffer moe_grp_tile_cnt_;
     kernels::MoeGroupedScratch moe_grouped_scratch_{};
-    // Tiny host staging buffers for zero-copy CPU execution of mmap-backed MoE spillover layers
+    // Strata-style Dynamic GPU Expert Cache (O(1) LRU USM Device pool for mmap MoE layers)
+    GpuExpertCache gpu_expert_cache_;
+    // Tiny host staging buffers for fallback CPU execution if GPU cache cannot fit
     std::vector<float> moe_cpu_x_norm_;
     std::vector<float> moe_cpu_out_;
     std::vector<float> moe_cpu_mid_;

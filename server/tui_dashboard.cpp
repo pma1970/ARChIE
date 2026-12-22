@@ -508,8 +508,9 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
     // Thread-safe snapshot of model metadata (may change live during hot-swap!)
     std::string snap_model_id, snap_model_name, snap_arch, snap_swap_target;
     std::size_t snap_n_layers = 0, snap_hidden = 0, snap_exp = 0, snap_exp_used = 0, snap_mmap_layers = 0;
+    std::size_t snap_cache_slots = 0;
     std::size_t snap_max_seq = 1;
-    std::uint64_t snap_dev_w = 0, snap_mmap_w = 0, snap_tot_w = 0, snap_act_w = 0;
+    std::uint64_t snap_dev_w = 0, snap_mmap_w = 0, snap_tot_w = 0, snap_act_w = 0, snap_cache_bytes = 0;
     bool snap_ple = false, snap_vision = false;
     {
         std::lock_guard<std::mutex> lock(telemetry_.history_mu);
@@ -522,6 +523,8 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         snap_exp = telemetry_.expert_count;
         snap_exp_used = telemetry_.expert_used_count;
         snap_mmap_layers = telemetry_.mmap_moe_layers;
+        snap_cache_slots = telemetry_.gpu_expert_cache_slots;
+        snap_cache_bytes = telemetry_.gpu_expert_cache_bytes;
         snap_max_seq = std::max<std::size_t>(1, telemetry_.max_seq_len);
         snap_dev_w = telemetry_.device_weight_bytes;
         snap_mmap_w = telemetry_.mmap_weight_bytes;
@@ -652,6 +655,14 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
 
         const std::uint64_t pc_hits = telemetry_.prefix_cache_hits.load(std::memory_order_relaxed);
         const std::uint64_t pc_saved = telemetry_.prefix_tokens_saved.load(std::memory_order_relaxed);
+        const std::uint64_t ec_hits = telemetry_.gpu_expert_cache_hits.load(std::memory_order_relaxed);
+        const std::uint64_t ec_misses = telemetry_.gpu_expert_cache_misses.load(std::memory_order_relaxed);
+        const double ec_hit_pct = (ec_hits + ec_misses > 0)
+            ? (100.0 * static_cast<double>(ec_hits) / static_cast<double>(ec_hits + ec_misses)) : 0.0;
+        const std::string vram_sub = (snap_cache_slots > 0)
+            ? (std::to_string(gpu_layers) + "+" + std::to_string(snap_cache_slots) + " LRU (" +
+               fmt_fixed(ec_hit_pct, 0) + "% hit)")
+            : (std::to_string(gpu_layers) + "/" + std::to_string(snap_n_layers) + " layers GPU");
 
         CardLines r1[4] = {
             build_card(
@@ -669,7 +680,7 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
             build_card(
                 "VRAM (USM)",
                 fmt_fixed(vram_used_gb, 2) + " / " + fmt_fixed(vram_cap_gb, 1) + " GiB",
-                std::to_string(gpu_layers) + "/" + std::to_string(snap_n_layers) + " layers GPU",
+                vram_sub,
                 make_bar(vram_frac, inner_g, (vram_frac > 0.93 ? pal.fg_warn : pal.fg_acc), pal.fg_trk),
                 card_w, pal),
             build_card(
@@ -729,9 +740,20 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
                       pal.fg_dim + fmt_k(cur_seq) + " / " + fmt_k(max_seq) + "  " +
                       fmt_fixed(ctx_frac * 100.0, 0) + "%" + pal.reset;
         left_col[1] = make_bar(ctx_frac, left_w, pal.fg_acc, pal.fg_trk);
-        left_col[2] = std::string(pal.fg_main) + "Weights VRAM" + pal.reset + "  " +
-                      pal.fg_dim + fmt_fixed(dev_w_gb, 2) + " / " + fmt_fixed(tot_w_gb, 2) + " GiB" + pal.reset;
-        left_col[3] = make_bar(w_frac, left_w, pal.fg_acc, pal.fg_trk);
+        if (snap_cache_slots > 0 && snap_exp > 0) {
+            const std::size_t total_exps = snap_n_layers * snap_exp;
+            const std::size_t vram_exps = gpu_layers * snap_exp + snap_cache_slots;
+            const double exp_frac = (total_exps > 0)
+                ? (static_cast<double>(vram_exps) / static_cast<double>(total_exps)) : w_frac;
+            left_col[2] = std::string(pal.fg_main) + "Experts VRAM" + pal.reset + "  " +
+                          pal.fg_dim + fmt_commas(vram_exps) + " \xc2\xb7 " +
+                          fmt_fixed(static_cast<double>(snap_cache_bytes) / (1024.0 * 1024.0), 0) + " MiB LRU" + pal.reset;
+            left_col[3] = make_bar(exp_frac, left_w, pal.fg_acc, pal.fg_trk);
+        } else {
+            left_col[2] = std::string(pal.fg_main) + "Weights VRAM" + pal.reset + "  " +
+                          pal.fg_dim + fmt_fixed(dev_w_gb, 2) + " / " + fmt_fixed(tot_w_gb, 2) + " GiB" + pal.reset;
+            left_col[3] = make_bar(w_frac, left_w, pal.fg_acc, pal.fg_trk);
+        }
         left_col[4] = std::string(pal.fg_main) + "System RAM  " + pal.reset + "  " +
                       pal.fg_dim + fmt_fixed(ram_used_gb, 1) + " / " + fmt_fixed(ram_tot_gb, 0) + " GiB" + pal.reset;
         left_col[5] = make_bar(ram_frac, left_w, (ram_frac > 0.88 ? pal.fg_warn : pal.fg_acc), pal.fg_trk);

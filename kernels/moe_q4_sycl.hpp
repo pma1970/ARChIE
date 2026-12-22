@@ -132,4 +132,27 @@ sycl::event moe_grouped_down_scatter_q4_arc_f32(
     std::size_t moe_inter,
     const float* residual = nullptr);
 
+// Single-launch vectorized (16-byte uint4) GPU scatter-upload from pinned USM Host staging
+// directly into USM Device GpuExpertCache slots (eliminates WDDM pageable q.memcpy traps!).
+sycl::event moe_cache_upload_experts(
+    sycl::queue& q,
+    const std::uint8_t* src_g_qs,
+    const std::uint8_t* src_g_sc,
+    const std::uint8_t* src_u_qs,
+    const std::uint8_t* src_u_sc,
+    const std::uint8_t* src_d_qs,
+    const std::uint8_t* src_d_sc,
+    std::uint8_t* dst_g_qs,
+    std::uint8_t* dst_g_sc,
+    std::uint8_t* dst_u_qs,
+    std::uint8_t* dst_u_sc,
+    std::uint8_t* dst_d_qs,
+    std::uint8_t* dst_d_sc,
+    const std::int32_t* dst_slots,
+    std::size_t n_batch,
+    std::size_t gu_qs_bytes,
+    std::size_t gu_sc_bytes,
+    std::size_t dn_qs_bytes,
+    std::size_t dn_sc_bytes);
+
 }  // namespace iearc::kernels

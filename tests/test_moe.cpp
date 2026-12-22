@@ -2,6 +2,7 @@
 #include "core/memory.hpp"
 #include "core/tensor.hpp"
 #include "kernels/moe_q4_sycl.hpp"
+#include "model/gpu_expert_cache.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -290,6 +291,90 @@ int main() {
             std::cout << "[TEST] moe_grouped_prefill_M48 (GeGLU G32)  | mid_err=" << g32_mid_err
                       << " out_err=" << g32_out_err << "\n";
             REQUIRE(g32_mid_err < 2e-2f && g32_out_err < 2e-2f, "Expert-Grouped MoE prefill (GeGLU G32) error too high");
+
+            // 1c. Strata-style Dynamic GpuExpertCache verification (pinned USM Host staging + uint4 GPU scatter-upload!)
+            {
+                constexpr std::size_t kCacheSlots = 48;
+                const std::size_t cache_max_tiles = std::min(
+                    max_mk, kCacheSlots + max_mk / iearc::kernels::MoeGroupedScratch::kTileT);
+                auto cs_mk = iearc::UsmBuffer::allocate(ctx, max_mk * sizeof(std::int32_t), iearc::AllocKind::Device);
+                auto cs_exp = iearc::UsmBuffer::allocate(ctx, cache_max_tiles * sizeof(std::int32_t), iearc::AllocKind::Device);
+                auto cs_st = iearc::UsmBuffer::allocate(ctx, cache_max_tiles * sizeof(std::int32_t), iearc::AllocKind::Device);
+                auto cs_len = iearc::UsmBuffer::allocate(ctx, cache_max_tiles * sizeof(std::int32_t), iearc::AllocKind::Device);
+                auto cs_cnt = iearc::UsmBuffer::allocate(ctx, sizeof(std::uint32_t), iearc::AllocKind::Device);
+                iearc::kernels::MoeGroupedScratch gscr_c{
+                    cs_mk.as<std::int32_t>(), cs_exp.as<std::int32_t>(), cs_st.as<std::int32_t>(),
+                    cs_len.as<std::int32_t>(), cs_cnt.as<std::uint32_t>(), cache_max_tiles
+                };
+
+                iearc::GpuExpertCache cache;
+                // 2 layers, E=32 experts each (64 total), cache holds 48 slots (>= E=32, < 64 -> forces real LRU eviction!)
+                cache.init(ctx, iearc::DType::Q4_ARC_G128, /*n_layers=*/2, E, H, inter, kCacheSlots, max_mk);
+
+                // Step 1: Prefill M=48 on layer 0 via pinned USM Host staging + uint4 GPU scatter-upload!
+                auto prep0 = cache.prepare_layer(q, 0, Wg, Wu, Wd, topk_ids.as<std::int32_t>(), M, top_k);
+                REQUIRE(cache.misses() > 0 && cache.misses() <= E, "Unexpected miss count on cold layer 0");
+                iearc::kernels::moe_group_tokens_by_expert(q, prep0.slot_ids, M, top_k, prep0.effective_n_experts, gscr_c);
+                iearc::kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                    q, x.as<float>(), cache.gate_view(), cache.up_view(), gscr_c, mid_grp.as<float>(),
+                    M, top_k, prep0.effective_n_experts, inter, H, /*use_geglu=*/false);
+                iearc::kernels::moe_grouped_down_scatter_q4_arc_f32(
+                    q, mid_grp.as<float>(), cache.down_view(), topk_w.as<float>(), gscr_c,
+                    out_grp.as<float>(), M, top_k, prep0.effective_n_experts, H, inter, res.as<float>());
+                q.wait_and_throw();
+
+                // Re-compute SwiGLU G128 reference for exact check
+                iearc::kernels::moe_gate_up_swiglu_q4_arc_f32(
+                    q, x.as<float>(), Wg, Wu, topk_ids.as<std::int32_t>(), mid_ref.as<float>(),
+                    M, top_k, inter, H, /*use_geglu=*/false);
+                iearc::kernels::moe_down_accumulate_q4_arc_f32(
+                    q, mid_ref.as<float>(), Wd, topk_ids.as<std::int32_t>(), topk_w.as<float>(),
+                    out_ref.as<float>(), M, top_k, H, inter, res.as<float>());
+                q.wait_and_throw();
+
+                float bulk_err = 0.0f;
+                for (std::size_t i = 0; i < M * H; ++i)
+                    bulk_err = std::max(bulk_err, std::fabs(out_grp.as<float>()[i] - out_ref.as<float>()[i]));
+                REQUIRE(bulk_err < 2e-2f, "GpuExpertCache bulk prefill error too high");
+
+                // Step 2: Decode M=1 on layer 0 -> 100% cache HIT (0 misses!)
+                const std::uint64_t misses_before_hit = cache.misses();
+                auto prep_hit = cache.prepare_layer(q, 0, Wg, Wu, Wd, topk_ids.as<std::int32_t>(), 1, top_k);
+                REQUIRE(!prep_hit.used_bulk_load && cache.misses() == misses_before_hit,
+                        "Expected 100% cache hit on warm layer 0");
+                iearc::kernels::moe_gate_up_swiglu_q4_arc_f32(
+                    q, x.as<float>(), cache.gate_view(), cache.up_view(), prep_hit.slot_ids, mid_grp.as<float>(),
+                    1, top_k, inter, H, /*use_geglu=*/false);
+                iearc::kernels::moe_down_accumulate_q4_arc_f32(
+                    q, mid_grp.as<float>(), cache.down_view(), prep_hit.slot_ids, topk_w.as<float>(),
+                    out_grp.as<float>(), 1, top_k, H, inter, res.as<float>());
+                q.wait_and_throw();
+
+                float hit_err = 0.0f;
+                for (std::size_t i = 0; i < H; ++i)
+                    hit_err = std::max(hit_err, std::fabs(out_grp.as<float>()[i] - out_ref.as<float>()[i]));
+                REQUIRE(hit_err < 1e-5f, "GpuExpertCache LRU decode hit mismatch");
+
+                // Step 3: Decode M=1 on layer 1 (misses & allocates from remaining 16 empty slots + LRU!)
+                auto prep_l1 = cache.prepare_layer(q, 1, Wg, Wu, Wd, topk_ids.as<std::int32_t>(), 1, top_k);
+                iearc::kernels::moe_gate_up_swiglu_q4_arc_f32(
+                    q, x.as<float>(), cache.gate_view(), cache.up_view(), prep_l1.slot_ids, mid_grp.as<float>(),
+                    1, top_k, inter, H, /*use_geglu=*/false);
+                iearc::kernels::moe_down_accumulate_q4_arc_f32(
+                    q, mid_grp.as<float>(), cache.down_view(), prep_l1.slot_ids, topk_w.as<float>(),
+                    out_grp.as<float>(), 1, top_k, H, inter, res.as<float>());
+                q.wait_and_throw();
+
+                float l1_err = 0.0f;
+                for (std::size_t i = 0; i < H; ++i)
+                    l1_err = std::max(l1_err, std::fabs(out_grp.as<float>()[i] - out_ref.as<float>()[i]));
+                REQUIRE(l1_err < 1e-5f, "GpuExpertCache LRU decode miss+upload mismatch");
+
+                std::cout << "[TEST] gpu_expert_cache_lru_and_bulk       | bulk_err=" << bulk_err
+                          << " lru_err=" << std::max(hit_err, l1_err)
+                          << " hits=" << cache.hits() << " misses=" << cache.misses()
+                          << " bulk=" << cache.bulk_loads() << "\n";
+            }
         }
 
         // 2. Live Intel Arc B390 Benchmark: REAL Qwen3.5-35B-A3B / Qwen4-35B-A3B MoE shape!

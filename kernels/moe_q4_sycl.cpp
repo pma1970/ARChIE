@@ -652,8 +652,8 @@ sycl::event moe_group_tokens_by_expert(
     std::size_t n_experts,
     const MoeGroupedScratch& scratch) {
     if (M == 0 || top_k == 0 || n_experts == 0) return sycl::event{};
-    if (n_experts > 512) {
-        throw std::invalid_argument("moe_group_tokens_by_expert supports n_experts <= 512.");
+    if (n_experts > 2048) {
+        throw std::invalid_argument("moe_group_tokens_by_expert supports n_experts <= 2048.");
     }
     const std::size_t total_mk = M * top_k;
     constexpr std::size_t kWgSize = 256;
@@ -1661,6 +1661,130 @@ sycl::event moe_grouped_down_scatter_q4_arc_f32(
     return launch_moe_grouped_down_scatter<128>(
         q, mid, W_down_exps.q4_qs(), W_down_exps.q4_scales(),
         topk_weights, scratch, out, residual, M, top_k, n_experts, hidden_size, moe_inter);
+}
+
+sycl::event moe_cache_upload_experts(
+    sycl::queue& q,
+    const std::uint8_t* src_g_qs,
+    const std::uint8_t* src_g_sc,
+    const std::uint8_t* src_u_qs,
+    const std::uint8_t* src_u_sc,
+    const std::uint8_t* src_d_qs,
+    const std::uint8_t* src_d_sc,
+    std::uint8_t* dst_g_qs,
+    std::uint8_t* dst_g_sc,
+    std::uint8_t* dst_u_qs,
+    std::uint8_t* dst_u_sc,
+    std::uint8_t* dst_d_qs,
+    std::uint8_t* dst_d_sc,
+    const std::int32_t* dst_slots,
+    std::size_t n_batch,
+    std::size_t gu_qs_bytes,
+    std::size_t gu_sc_bytes,
+    std::size_t dn_qs_bytes,
+    std::size_t dn_sc_bytes) {
+    if (n_batch == 0) return sycl::event{};
+
+    const std::size_t gu_qs_v = gu_qs_bytes >> 4;
+    const std::size_t gu_sc_v = gu_sc_bytes >> 4;
+    const std::size_t dn_qs_v = dn_qs_bytes >> 4;
+    const std::size_t dn_sc_v = dn_sc_bytes >> 4;
+    const std::size_t per_exp_v = 2 * (gu_qs_v + gu_sc_v) + dn_qs_v + dn_sc_v;
+    const bool aligned16 =
+        ((gu_qs_bytes | gu_sc_bytes | dn_qs_bytes | dn_sc_bytes) & 15u) == 0u;
+
+    constexpr std::size_t kWgSize = 256;
+    const std::size_t wgs_per_exp = (n_batch <= 4) ? 24 : ((n_batch <= 12) ? 12 : 8);
+    const std::size_t total_wgs = n_batch * wgs_per_exp;
+    const std::size_t threads_per_exp = wgs_per_exp * kWgSize;
+
+    if (aligned16) {
+        const std::size_t off1 = gu_qs_v;
+        const std::size_t off2 = off1 + gu_sc_v;
+        const std::size_t off3 = off2 + gu_qs_v;
+        const std::size_t off4 = off3 + gu_sc_v;
+        const std::size_t off5 = off4 + dn_qs_v;
+        return q.submit([&](sycl::handler& h) {
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(total_wgs * kWgSize), sycl::range<1>(kWgSize)),
+                [=](sycl::nd_item<1> item) {
+                    const std::size_t wg = item.get_group_linear_id();
+                    const std::size_t b = wg / wgs_per_exp;
+                    const std::size_t local_wg = wg % wgs_per_exp;
+                    const std::size_t tid = local_wg * kWgSize + item.get_local_linear_id();
+                    const std::size_t dst_slot = static_cast<std::size_t>(dst_slots[b]);
+
+                    const auto* sg_qs = reinterpret_cast<const sycl::uint4*>(src_g_qs + b * gu_qs_bytes);
+                    const auto* sg_sc = reinterpret_cast<const sycl::uint4*>(src_g_sc + b * gu_sc_bytes);
+                    const auto* su_qs = reinterpret_cast<const sycl::uint4*>(src_u_qs + b * gu_qs_bytes);
+                    const auto* su_sc = reinterpret_cast<const sycl::uint4*>(src_u_sc + b * gu_sc_bytes);
+                    const auto* sd_qs = reinterpret_cast<const sycl::uint4*>(src_d_qs + b * dn_qs_bytes);
+                    const auto* sd_sc = reinterpret_cast<const sycl::uint4*>(src_d_sc + b * dn_sc_bytes);
+
+                    auto* dg_qs = reinterpret_cast<sycl::uint4*>(dst_g_qs + dst_slot * gu_qs_bytes);
+                    auto* dg_sc = reinterpret_cast<sycl::uint4*>(dst_g_sc + dst_slot * gu_sc_bytes);
+                    auto* du_qs = reinterpret_cast<sycl::uint4*>(dst_u_qs + dst_slot * gu_qs_bytes);
+                    auto* du_sc = reinterpret_cast<sycl::uint4*>(dst_u_sc + dst_slot * gu_sc_bytes);
+                    auto* dd_qs = reinterpret_cast<sycl::uint4*>(dst_d_qs + dst_slot * dn_qs_bytes);
+                    auto* dd_sc = reinterpret_cast<sycl::uint4*>(dst_d_sc + dst_slot * dn_sc_bytes);
+
+                    for (std::size_t idx = tid; idx < per_exp_v; idx += threads_per_exp) {
+                        if (idx < off1) {
+                            dg_qs[idx] = sg_qs[idx];
+                        } else if (idx < off2) {
+                            dg_sc[idx - off1] = sg_sc[idx - off1];
+                        } else if (idx < off3) {
+                            du_qs[idx - off2] = su_qs[idx - off2];
+                        } else if (idx < off4) {
+                            du_sc[idx - off3] = su_sc[idx - off3];
+                        } else if (idx < off5) {
+                            dd_qs[idx - off4] = sd_qs[idx - off4];
+                        } else {
+                            dd_sc[idx - off5] = sd_sc[idx - off5];
+                        }
+                    }
+                });
+        });
+    }
+
+    // Portable byte fallback if any slice isn't 16-byte aligned
+    const std::size_t per_exp_b = 2 * (gu_qs_bytes + gu_sc_bytes) + dn_qs_bytes + dn_sc_bytes;
+    const std::size_t o1 = gu_qs_bytes;
+    const std::size_t o2 = o1 + gu_sc_bytes;
+    const std::size_t o3 = o2 + gu_qs_bytes;
+    const std::size_t o4 = o3 + gu_sc_bytes;
+    const std::size_t o5 = o4 + dn_qs_bytes;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(total_wgs * kWgSize), sycl::range<1>(kWgSize)),
+            [=](sycl::nd_item<1> item) {
+                const std::size_t wg = item.get_group_linear_id();
+                const std::size_t b = wg / wgs_per_exp;
+                const std::size_t local_wg = wg % wgs_per_exp;
+                const std::size_t tid = local_wg * kWgSize + item.get_local_linear_id();
+                const std::size_t dst_slot = static_cast<std::size_t>(dst_slots[b]);
+                for (std::size_t idx = tid; idx < per_exp_b; idx += threads_per_exp) {
+                    if (idx < o1) {
+                        dst_g_qs[dst_slot * gu_qs_bytes + idx] = src_g_qs[b * gu_qs_bytes + idx];
+                    } else if (idx < o2) {
+                        const std::size_t k = idx - o1;
+                        dst_g_sc[dst_slot * gu_sc_bytes + k] = src_g_sc[b * gu_sc_bytes + k];
+                    } else if (idx < o3) {
+                        const std::size_t k = idx - o2;
+                        dst_u_qs[dst_slot * gu_qs_bytes + k] = src_u_qs[b * gu_qs_bytes + k];
+                    } else if (idx < o4) {
+                        const std::size_t k = idx - o3;
+                        dst_u_sc[dst_slot * gu_sc_bytes + k] = src_u_sc[b * gu_sc_bytes + k];
+                    } else if (idx < o5) {
+                        const std::size_t k = idx - o4;
+                        dst_d_qs[dst_slot * dn_qs_bytes + k] = src_d_qs[b * dn_qs_bytes + k];
+                    } else {
+                        const std::size_t k = idx - o5;
+                        dst_d_sc[dst_slot * dn_sc_bytes + k] = src_d_sc[b * dn_sc_bytes + k];
+                    }
+                }
+            });
+    });
 }
 
 }  // namespace iearc::kernels

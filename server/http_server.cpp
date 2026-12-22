@@ -456,6 +456,8 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
         telemetry_.expert_count = model_->config().expert_count;
         telemetry_.expert_used_count = model_->config().expert_used_count;
         telemetry_.mmap_moe_layers = model_->mmap_moe_layers();
+        telemetry_.gpu_expert_cache_slots = model_->gpu_expert_cache_slots();
+        telemetry_.gpu_expert_cache_bytes = model_->gpu_expert_cache_bytes();
         telemetry_.max_seq_len = cfg_.max_seq_len;
         telemetry_.total_weight_bytes = model_->weight_bytes();
         telemetry_.device_weight_bytes = model_->device_weight_bytes();
@@ -466,6 +468,8 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
         telemetry_.swapping_to_model.clear();
     }
     telemetry_.current_seq_len.store(0, std::memory_order_relaxed);
+    telemetry_.gpu_expert_cache_hits.store(0, std::memory_order_relaxed);
+    telemetry_.gpu_expert_cache_misses.store(0, std::memory_order_relaxed);
 
     warmup_gpu();
 
@@ -925,6 +929,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 telemetry_.last_ttft_ms.store(ttft_ms, std::memory_order_relaxed);
                 telemetry_.last_prefill_tps.store(prefill_tps_now, std::memory_order_relaxed);
                 telemetry_.current_seq_len.store(state_->seq_len(), std::memory_order_relaxed);
+                telemetry_.gpu_expert_cache_hits.store(model_->gpu_expert_cache_hits(), std::memory_order_relaxed);
+                telemetry_.gpu_expert_cache_misses.store(model_->gpu_expert_cache_misses(), std::memory_order_relaxed);
                 telemetry_.state.store(static_cast<int>(ModelRunState::Generating), std::memory_order_relaxed);
 
                 // Prepare incremental parser + streaming/accumulation buffers
@@ -1013,6 +1019,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     // Zero-overhead atomic live telemetry update for Strata TUI
                     telemetry_.active_gen_tokens.store(n_gen, std::memory_order_relaxed);
                     telemetry_.current_seq_len.store(state_->seq_len(), std::memory_order_relaxed);
+                telemetry_.gpu_expert_cache_hits.store(model_->gpu_expert_cache_hits(), std::memory_order_relaxed);
+                telemetry_.gpu_expert_cache_misses.store(model_->gpu_expert_cache_misses(), std::memory_order_relaxed);
                     if (n_gen > 1) {
                         const auto now_t = std::chrono::steady_clock::now();
                         const double el_ms = std::chrono::duration<double, std::milli>(now_t - t_decode_start).count();
@@ -1179,6 +1187,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 telemetry_.last_decode_tps.store(decode_tps, std::memory_order_relaxed);
                 telemetry_.last_eff_bw_gbs.store(eff_bw, std::memory_order_relaxed);
                 telemetry_.current_seq_len.store(state_->seq_len(), std::memory_order_relaxed);
+                telemetry_.gpu_expert_cache_hits.store(model_->gpu_expert_cache_hits(), std::memory_order_relaxed);
+                telemetry_.gpu_expert_cache_misses.store(model_->gpu_expert_cache_misses(), std::memory_order_relaxed);
                 if (spec_stats.drafted_tokens > 0) {
                     telemetry_.spec_drafted_total.fetch_add(spec_stats.drafted_tokens, std::memory_order_relaxed);
                     telemetry_.spec_accepted_total.fetch_add(spec_stats.accepted_tokens, std::memory_order_relaxed);

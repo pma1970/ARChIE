@@ -40,7 +40,7 @@ void print_usage() {
         << "  --no-think              Disable <think> reasoning block\n"
         << "  --max-tokens <N>        Max tokens to generate (default: 128)\n"
         << "  --max-seq <N>           Max KV cache context length (default: 4096)\n"
-        << "  --chunk <N>             Prefill chunk size (default: 128)\n"
+        << "  --chunk <N>             Prefill chunk size (default: 256)\n"
         << "  --temp <float>          Temperature, <=0 for greedy (default: 0.0)\n"
         << "  --top-k <N>             Top-K sampling (default: 40)\n"
         << "  --top-p <float>         Top-P nucleus sampling (default: 0.95)\n"
@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     bool enable_speculative = false;
     int max_tokens = 128;
     std::size_t max_seq = 4096;
-    std::size_t prefill_chunk = 128;
+    std::size_t prefill_chunk = 256;
     iearc::SamplingParams sp{};
     iearc::AllocKind weight_kind = iearc::AllocKind::Device;
 

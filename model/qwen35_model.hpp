@@ -4,6 +4,7 @@
 #include "core/memory.hpp"
 #include "core/tensor.hpp"
 #include "kernels/attention_sycl.hpp"
+#include "kernels/moe_q4_sycl.hpp"
 #include "model/ple_sidecar.hpp"
 #include "model/q4arc_loader.hpp"
 #include "runtime/kv_state.hpp"
@@ -122,7 +123,7 @@ public:
     Qwen35Model(
         DeviceContext& ctx,
         const Q4ArcFile& file,
-        std::size_t max_prefill_chunk = 128,
+        std::size_t max_prefill_chunk = 256,
         AllocKind weight_alloc_kind = AllocKind::Device,
         MemoryTracker* tracker = nullptr,
         const std::string& ple_gguf_path = "",
@@ -288,7 +289,7 @@ private:
 
     DeviceContext& ctx_;
     Qwen35Config cfg_;
-    std::size_t max_prefill_chunk_ = 128;
+    std::size_t max_prefill_chunk_ = 256;
     std::uint64_t weight_bytes_ = 0;
     std::uint64_t active_weight_bytes_ = 0;
     std::uint64_t device_weight_bytes_ = 0;
@@ -335,6 +336,13 @@ private:
     UsmBuffer moe_topk_weights_;   // Shared [max_prefill_chunk, top_k] (when mmap MoE) or Device
     UsmBuffer moe_mid_buf_;        // Device [max_prefill_chunk, top_k, expert_ffn_size]
     UsmBuffer moe_shexp_out_;      // Device [max_prefill_chunk, hidden]
+    // Tiny VRAM scratch (~16 KiB) for Expert-Grouped MoE Prefill (M >= 8)
+    UsmBuffer moe_grp_sorted_mk_;
+    UsmBuffer moe_grp_tile_exp_;
+    UsmBuffer moe_grp_tile_start_;
+    UsmBuffer moe_grp_tile_len_;
+    UsmBuffer moe_grp_tile_cnt_;
+    kernels::MoeGroupedScratch moe_grouped_scratch_{};
     // Tiny host staging buffers for zero-copy CPU execution of mmap-backed MoE spillover layers
     std::vector<float> moe_cpu_x_norm_;
     std::vector<float> moe_cpu_out_;

@@ -31,7 +31,7 @@ void print_usage() {
         << "  --model-id <id>    Exposed OpenAI model ID (default: qwen3.5-9b)\n"
         << "  --max-seq <N>           Max KV context length (default: 16384)\n"
         << "  --max-tokens <N>        Default max output tokens when omitted (default: 16384)\n"
-        << "  --chunk <N>             Prefill chunk size (default: 128)\n"
+        << "  --chunk <N>             Prefill chunk size (default: 256)\n"
         << "  --temp <float>          Default temperature (default: 0.6)\n"
         << "  --top-p <float>         Default top-p nucleus sampling (default: 0.95)\n"
         << "  --top-k <N>             Default top-k sampling (default: 20)\n"
@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string ple_gguf_path;
     std::string mmproj_path;
-    std::size_t prefill_chunk = 128;
+    std::size_t prefill_chunk = 256;
     iearc::server::ServerConfig cfg{};
 
     for (int i = 1; i < argc; ++i) {

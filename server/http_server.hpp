@@ -28,7 +28,7 @@ struct ServerConfig {
     std::string ple_gguf_path;    // Optional Qwen4 PLE sidecar GGUF
     std::string mmproj_path;      // Optional Qwen4 Vision mmproj-F16 GGUF
     std::size_t max_seq_len = 16384;
-    std::size_t prefill_chunk = 128;
+    std::size_t prefill_chunk = 256;
     int default_max_tokens = 16384;
     float default_temperature = 0.6f;
     float default_top_p = 0.95f;

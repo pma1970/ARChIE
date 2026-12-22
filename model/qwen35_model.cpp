@@ -944,6 +944,28 @@ Qwen35Model::Qwen35Model(
         moe_shexp_out_ = UsmBuffer::allocate(
             ctx_, M * cfg_.hidden_size * sizeof(float), AllocKind::Device, tracker, "moe_shexp_out");
 
+        const std::size_t max_mk = M * cfg_.expert_used_count;
+        const std::size_t max_tiles = std::min(
+            max_mk, cfg_.expert_count + max_mk / kernels::MoeGroupedScratch::kTileT);
+        moe_grp_sorted_mk_ = UsmBuffer::allocate(
+            ctx_, max_mk * sizeof(std::int32_t), AllocKind::Device, tracker, "moe_grp_mk");
+        moe_grp_tile_exp_ = UsmBuffer::allocate(
+            ctx_, max_tiles * sizeof(std::int32_t), AllocKind::Device, tracker, "moe_grp_exp");
+        moe_grp_tile_start_ = UsmBuffer::allocate(
+            ctx_, max_tiles * sizeof(std::int32_t), AllocKind::Device, tracker, "moe_grp_st");
+        moe_grp_tile_len_ = UsmBuffer::allocate(
+            ctx_, max_tiles * sizeof(std::int32_t), AllocKind::Device, tracker, "moe_grp_len");
+        moe_grp_tile_cnt_ = UsmBuffer::allocate(
+            ctx_, sizeof(std::uint32_t), AllocKind::Device, tracker, "moe_grp_cnt");
+        moe_grouped_scratch_ = kernels::MoeGroupedScratch{
+            moe_grp_sorted_mk_.as<std::int32_t>(),
+            moe_grp_tile_exp_.as<std::int32_t>(),
+            moe_grp_tile_start_.as<std::int32_t>(),
+            moe_grp_tile_len_.as<std::int32_t>(),
+            moe_grp_tile_cnt_.as<std::uint32_t>(),
+            max_tiles
+        };
+
         if (has_mmap_moe_) {
             moe_cpu_x_norm_.resize(M * cfg_.hidden_size);
             moe_cpu_out_.resize(M * cfg_.hidden_size);
@@ -1387,15 +1409,31 @@ void Qwen35Model::forward_chunk(
                 moe_router_logits_.as<float>());
 
             if (!lw.moe_mmap_backed) {
-                kernels::moe_gate_up_swiglu_q4_arc_f32(
-                    q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps,
-                    moe_topk_ids_.as<std::int32_t>(), moe_mid_buf_.as<float>(),
-                    M, cfg_.expert_used_count, cfg_.expert_ffn_size, H);
+                if (M >= 8 && cfg_.expert_count <= 512) {
+                    kernels::moe_group_tokens_by_expert(
+                        q, moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count,
+                        cfg_.expert_count, moe_grouped_scratch_);
+                    kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps,
+                        moe_grouped_scratch_, moe_mid_buf_.as<float>(),
+                        M, cfg_.expert_used_count, cfg_.expert_count, cfg_.expert_ffn_size, H,
+                        /*use_geglu=*/false);
+                    kernels::moe_grouped_down_scatter_q4_arc_f32(
+                        q, moe_mid_buf_.as<float>(), lw.ffn_down_exps,
+                        moe_topk_weights_.as<float>(), moe_grouped_scratch_,
+                        x, M, cfg_.expert_used_count, cfg_.expert_count, H, cfg_.expert_ffn_size,
+                        is_q4 ? nullptr : x);
+                } else {
+                    kernels::moe_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps,
+                        moe_topk_ids_.as<std::int32_t>(), moe_mid_buf_.as<float>(),
+                        M, cfg_.expert_used_count, cfg_.expert_ffn_size, H);
 
-                kernels::moe_down_accumulate_q4_arc_f32(
-                    q, moe_mid_buf_.as<float>(), lw.ffn_down_exps,
-                    moe_topk_ids_.as<std::int32_t>(), moe_topk_weights_.as<float>(),
-                    x, M, cfg_.expert_used_count, H, cfg_.expert_ffn_size, is_q4 ? nullptr : x);
+                    kernels::moe_down_accumulate_q4_arc_f32(
+                        q, moe_mid_buf_.as<float>(), lw.ffn_down_exps,
+                        moe_topk_ids_.as<std::int32_t>(), moe_topk_weights_.as<float>(),
+                        x, M, cfg_.expert_used_count, H, cfg_.expert_ffn_size, is_q4 ? nullptr : x);
+                }
                 if (do_profile) prof_moe_gpu_ms += prof_dt(t_moe0, prof_mark());
             } else {
                 // Zero-copy in-place multi-threaded CPU execution directly on mmap weights!
@@ -1434,59 +1472,137 @@ void Qwen35Model::forward_chunk(
                 const std::size_t dn_exp_qs = H * dn_row_qs;
                 const std::size_t dn_exp_sc = H * dn_row_sc;
 
-                // Stage A: Fine-grained dynamic parallel Gate+Up+SwiGLU across all (m, k, row_tile)
-                constexpr std::size_t kGateTile = 64;
-                const std::size_t gate_tiles = (inter + kGateTile - 1) / kGateTile;
-                cpu_moe_pool_->parallel_for(M * top_k * gate_tiles, [&](std::size_t task_id) {
-                    const std::size_t mk = task_id / gate_tiles;
-                    const std::size_t r0 = (task_id % gate_tiles) * kGateTile;
-                    const std::size_t r1 = std::min(r0 + kGateTile, inter);
-                    const std::size_t m = mk / top_k;
-                    const std::size_t e = static_cast<std::size_t>(topk_ids[mk]);
-                    const float* xm = x_in + m * H;
-                    float* mid_mk = mid_all + mk * inter;
-                    const std::uint8_t* eg_qs = g_qs + e * gu_exp_qs;
-                    const std::uint16_t* eg_sc = g_sc + e * gu_exp_sc;
-                    const std::uint8_t* eu_qs = u_qs + e * gu_exp_qs;
-                    const std::uint16_t* eu_sc = u_sc + e * gu_exp_sc;
-                    for (std::size_t r = r0; r < r1; ++r) {
-                        float vg = 0.0f, vu = 0.0f;
-                        if (is_g32) {
-                            dot_q4_gate_up_row_cpu<32>(
-                                eg_qs + r * gu_row_qs, eg_sc + r * gu_row_sc,
-                                eu_qs + r * gu_row_qs, eu_sc + r * gu_row_sc, lut, xm, H, vg, vu);
-                        } else {
-                            dot_q4_gate_up_row_cpu<128>(
-                                eg_qs + r * gu_row_qs, eg_sc + r * gu_row_sc,
-                                eu_qs + r * gu_row_qs, eu_sc + r * gu_row_sc, lut, xm, H, vg, vu);
-                        }
-                        mid_mk[r] = (vg / (1.0f + std::exp(-vg))) * vu;
-                    }
-                });
-
-                // Stage B: Fine-grained dynamic parallel Down+Weighted Accumulate across output row tiles
-                constexpr std::size_t kRowTile = 32;
-                const std::size_t row_tiles = (H + kRowTile - 1) / kRowTile;
-                cpu_moe_pool_->parallel_for(M * row_tiles, [&](std::size_t mt) {
-                    const std::size_t m = mt / row_tiles;
-                    const std::size_t r0 = (mt % row_tiles) * kRowTile;
-                    const std::size_t r1 = std::min(r0 + kRowTile, H);
-                    float* out_m = x_out + m * H;
-                    for (std::size_t k = 0; k < top_k; ++k) {
-                        const std::size_t mk = m * top_k + k;
+                // Stage A: Expert-grouped dynamic parallel Gate+Up+SwiGLU (keeps each expert hot in L2/L3 during prefill!)
+                if (M >= 4) {
+                    const std::size_t E = cfg_.expert_count;
+                    std::vector<std::uint32_t> counts(E, 0);
+                    for (std::size_t mk = 0; mk < M * top_k; ++mk) {
                         const std::size_t e = static_cast<std::size_t>(topk_ids[mk]);
-                        const float w = topk_w[mk];
-                        const float* mid_mk = mid_all + mk * inter;
-                        const std::uint8_t* ed_qs = d_qs + e * dn_exp_qs;
-                        const std::uint16_t* ed_sc = d_sc + e * dn_exp_sc;
-                        for (std::size_t r = r0; r < r1; ++r) {
-                            const float vd = is_g32
-                                ? dot_q4_row_cpu<32>(ed_qs + r * dn_row_qs, ed_sc + r * dn_row_sc, lut, mid_mk, inter)
-                                : dot_q4_row_cpu<128>(ed_qs + r * dn_row_qs, ed_sc + r * dn_row_sc, lut, mid_mk, inter);
-                            out_m[r] += w * vd;
-                        }
+                        if (e < E) ++counts[e];
                     }
-                });
+                    std::vector<std::uint32_t> offsets(E + 1, 0);
+                    for (std::size_t e = 0; e < E; ++e) offsets[e + 1] = offsets[e] + counts[e];
+                    std::vector<std::uint32_t> cur = offsets;
+                    std::vector<std::uint32_t> sorted_mk(M * top_k);
+                    for (std::size_t mk = 0; mk < M * top_k; ++mk) {
+                        const std::size_t e = static_cast<std::size_t>(topk_ids[mk]);
+                        sorted_mk[cur[e]++] = static_cast<std::uint32_t>(mk);
+                    }
+                    std::vector<std::uint32_t> active_exps;
+                    active_exps.reserve(E);
+                    for (std::size_t e = 0; e < E; ++e) {
+                        if (counts[e] > 0) active_exps.push_back(static_cast<std::uint32_t>(e));
+                    }
+                    // Each task owns 1 active expert: loads its weights ONCE into L2/L3 for all tokens hitting it!
+                    cpu_moe_pool_->parallel_for(active_exps.size(), [&](std::size_t idx) {
+                        const std::size_t e = active_exps[idx];
+                        const std::uint32_t b0 = offsets[e];
+                        const std::uint32_t b1 = offsets[e + 1];
+                        const std::uint8_t* eg_qs = g_qs + e * gu_exp_qs;
+                        const std::uint16_t* eg_sc = g_sc + e * gu_exp_sc;
+                        const std::uint8_t* eu_qs = u_qs + e * gu_exp_qs;
+                        const std::uint16_t* eu_sc = u_sc + e * gu_exp_sc;
+                        for (std::size_t r = 0; r < inter; ++r) {
+                            const std::uint8_t* rg_qs = eg_qs + r * gu_row_qs;
+                            const std::uint16_t* rg_sc = eg_sc + r * gu_row_sc;
+                            const std::uint8_t* ru_qs = eu_qs + r * gu_row_qs;
+                            const std::uint16_t* ru_sc = eu_sc + r * gu_row_sc;
+                            for (std::uint32_t s = b0; s < b1; ++s) {
+                                const std::size_t mk = sorted_mk[s];
+                                const std::size_t m = mk / top_k;
+                                const float* xm = x_in + m * H;
+                                float vg = 0.0f, vu = 0.0f;
+                                if (is_g32) {
+                                    dot_q4_gate_up_row_cpu<32>(rg_qs, rg_sc, ru_qs, ru_sc, lut, xm, H, vg, vu);
+                                } else {
+                                    dot_q4_gate_up_row_cpu<128>(rg_qs, rg_sc, ru_qs, ru_sc, lut, xm, H, vg, vu);
+                                }
+                                mid_all[mk * inter + r] = (vg / (1.0f + std::exp(-vg))) * vu;
+                            }
+                        }
+                    });
+
+                    // Stage B: Expert-grouped Down + accumulate per output row tile (still zero races on out_m!)
+                    constexpr std::size_t kRowTile = 32;
+                    const std::size_t row_tiles = (H + kRowTile - 1) / kRowTile;
+                    cpu_moe_pool_->parallel_for(row_tiles, [&](std::size_t rt) {
+                        const std::size_t r0 = rt * kRowTile;
+                        const std::size_t r1 = std::min(r0 + kRowTile, H);
+                        for (std::uint32_t e_u : active_exps) {
+                            const std::size_t e = e_u;
+                            const std::uint32_t b0 = offsets[e];
+                            const std::uint32_t b1 = offsets[e + 1];
+                            const std::uint8_t* ed_qs = d_qs + e * dn_exp_qs;
+                            const std::uint16_t* ed_sc = d_sc + e * dn_exp_sc;
+                            for (std::size_t r = r0; r < r1; ++r) {
+                                const std::uint8_t* rd_qs = ed_qs + r * dn_row_qs;
+                                const std::uint16_t* rd_sc = ed_sc + r * dn_row_sc;
+                                for (std::uint32_t s = b0; s < b1; ++s) {
+                                    const std::size_t mk = sorted_mk[s];
+                                    const std::size_t m = mk / top_k;
+                                    const float w = topk_w[mk];
+                                    const float* mid_mk = mid_all + mk * inter;
+                                    const float vd = is_g32
+                                        ? dot_q4_row_cpu<32>(rd_qs, rd_sc, lut, mid_mk, inter)
+                                        : dot_q4_row_cpu<128>(rd_qs, rd_sc, lut, mid_mk, inter);
+                                    x_out[m * H + r] += w * vd;
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    constexpr std::size_t kGateTile = 64;
+                    const std::size_t gate_tiles = (inter + kGateTile - 1) / kGateTile;
+                    cpu_moe_pool_->parallel_for(M * top_k * gate_tiles, [&](std::size_t task_id) {
+                        const std::size_t mk = task_id / gate_tiles;
+                        const std::size_t r0 = (task_id % gate_tiles) * kGateTile;
+                        const std::size_t r1 = std::min(r0 + kGateTile, inter);
+                        const std::size_t m = mk / top_k;
+                        const std::size_t e = static_cast<std::size_t>(topk_ids[mk]);
+                        const float* xm = x_in + m * H;
+                        float* mid_mk = mid_all + mk * inter;
+                        const std::uint8_t* eg_qs = g_qs + e * gu_exp_qs;
+                        const std::uint16_t* eg_sc = g_sc + e * gu_exp_sc;
+                        const std::uint8_t* eu_qs = u_qs + e * gu_exp_qs;
+                        const std::uint16_t* eu_sc = u_sc + e * gu_exp_sc;
+                        for (std::size_t r = r0; r < r1; ++r) {
+                            float vg = 0.0f, vu = 0.0f;
+                            if (is_g32) {
+                                dot_q4_gate_up_row_cpu<32>(
+                                    eg_qs + r * gu_row_qs, eg_sc + r * gu_row_sc,
+                                    eu_qs + r * gu_row_qs, eu_sc + r * gu_row_sc, lut, xm, H, vg, vu);
+                            } else {
+                                dot_q4_gate_up_row_cpu<128>(
+                                    eg_qs + r * gu_row_qs, eg_sc + r * gu_row_sc,
+                                    eu_qs + r * gu_row_qs, eu_sc + r * gu_row_sc, lut, xm, H, vg, vu);
+                            }
+                            mid_mk[r] = (vg / (1.0f + std::exp(-vg))) * vu;
+                        }
+                    });
+
+                    constexpr std::size_t kRowTile = 32;
+                    const std::size_t row_tiles = (H + kRowTile - 1) / kRowTile;
+                    cpu_moe_pool_->parallel_for(M * row_tiles, [&](std::size_t mt) {
+                        const std::size_t m = mt / row_tiles;
+                        const std::size_t r0 = (mt % row_tiles) * kRowTile;
+                        const std::size_t r1 = std::min(r0 + kRowTile, H);
+                        float* out_m = x_out + m * H;
+                        for (std::size_t k = 0; k < top_k; ++k) {
+                            const std::size_t mk = m * top_k + k;
+                            const std::size_t e = static_cast<std::size_t>(topk_ids[mk]);
+                            const float w = topk_w[mk];
+                            const float* mid_mk = mid_all + mk * inter;
+                            const std::uint8_t* ed_qs = d_qs + e * dn_exp_qs;
+                            const std::uint16_t* ed_sc = d_sc + e * dn_exp_sc;
+                            for (std::size_t r = r0; r < r1; ++r) {
+                                const float vd = is_g32
+                                    ? dot_q4_row_cpu<32>(ed_qs + r * dn_row_qs, ed_sc + r * dn_row_sc, lut, mid_mk, inter)
+                                    : dot_q4_row_cpu<128>(ed_qs + r * dn_row_qs, ed_sc + r * dn_row_sc, lut, mid_mk, inter);
+                                out_m[r] += w * vd;
+                            }
+                        }
+                    });
+                }
 
                 q.memcpy(x, moe_cpu_out_.data(), M * H * sizeof(float));
                 if (do_profile) prof_moe_cpu_ms += prof_dt(t_moe0, prof_mark());
@@ -1724,14 +1840,30 @@ void Qwen35Model::forward_chunk_gemma4(
             kernels::rmsnorm_f32(q, gemma_res, lw.pre_ffw_norm_2.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
 
             if (!lw.moe_mmap_backed) {
-                kernels::moe_gate_up_swiglu_q4_arc_f32(
-                    q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps,
-                    moe_topk_ids_.as<std::int32_t>(), moe_mid_buf_.as<float>(),
-                    M, cfg_.expert_used_count, cfg_.expert_ffn_size, H, /*use_geglu=*/true);
-                kernels::moe_down_accumulate_q4_arc_f32(
-                    q, moe_mid_buf_.as<float>(), lw.ffn_down_exps,
-                    moe_topk_ids_.as<std::int32_t>(), moe_topk_weights_.as<float>(),
-                    x, M, cfg_.expert_used_count, H, cfg_.expert_ffn_size, nullptr);
+                if (M >= 8 && cfg_.expert_count <= 512) {
+                    kernels::moe_group_tokens_by_expert(
+                        q, moe_topk_ids_.as<std::int32_t>(), M, cfg_.expert_used_count,
+                        cfg_.expert_count, moe_grouped_scratch_);
+                    kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps,
+                        moe_grouped_scratch_, moe_mid_buf_.as<float>(),
+                        M, cfg_.expert_used_count, cfg_.expert_count, cfg_.expert_ffn_size, H,
+                        /*use_geglu=*/true);
+                    kernels::moe_grouped_down_scatter_q4_arc_f32(
+                        q, moe_mid_buf_.as<float>(), lw.ffn_down_exps,
+                        moe_topk_weights_.as<float>(), moe_grouped_scratch_,
+                        x, M, cfg_.expert_used_count, cfg_.expert_count, H, cfg_.expert_ffn_size,
+                        nullptr);
+                } else {
+                    kernels::moe_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps,
+                        moe_topk_ids_.as<std::int32_t>(), moe_mid_buf_.as<float>(),
+                        M, cfg_.expert_used_count, cfg_.expert_ffn_size, H, /*use_geglu=*/true);
+                    kernels::moe_down_accumulate_q4_arc_f32(
+                        q, moe_mid_buf_.as<float>(), lw.ffn_down_exps,
+                        moe_topk_ids_.as<std::int32_t>(), moe_topk_weights_.as<float>(),
+                        x, M, cfg_.expert_used_count, H, cfg_.expert_ffn_size, nullptr);
+                }
             } else {
                 // Zero-copy CPU fallback for MoE spillover (with exact gelu_pytorch_tanh)
                 q.memcpy(moe_cpu_x_norm_.data(), x_norm, M * H * sizeof(float));

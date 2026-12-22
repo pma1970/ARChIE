@@ -193,6 +193,105 @@ int main() {
             REQUIRE(max_err < 1e-4f, "MoE block error too high");
         }
 
+        // 1b. Expert-Grouped MoE Prefill accuracy verification (M=48, E=32, top_k=8, H=512, inter=256)
+        //     Compares grouped prefill (SwiGLU G128 + GeGLU G32) directly against exact ungrouped kernels!
+        {
+            constexpr std::size_t M = 48, E = 32, top_k = 8, H = 512, inter = 256;
+            const std::size_t max_mk = M * top_k;
+            const std::size_t max_tiles = std::min(max_mk, E + max_mk / iearc::kernels::MoeGroupedScratch::kTileT);
+
+            auto x = iearc::UsmBuffer::allocate(ctx, M * H * sizeof(float));
+            auto res = iearc::UsmBuffer::allocate(ctx, M * H * sizeof(float));
+            auto gate_w = iearc::UsmBuffer::allocate(ctx, E * H * sizeof(float));
+            auto router_scratch = iearc::UsmBuffer::allocate(ctx, M * E * sizeof(float));
+            auto topk_ids = iearc::UsmBuffer::allocate(ctx, max_mk * sizeof(std::int32_t));
+            auto topk_w = iearc::UsmBuffer::allocate(ctx, max_mk * sizeof(float));
+            auto mid_ref = iearc::UsmBuffer::allocate(ctx, max_mk * inter * sizeof(float));
+            auto mid_grp = iearc::UsmBuffer::allocate(ctx, max_mk * inter * sizeof(float));
+            auto out_ref = iearc::UsmBuffer::allocate(ctx, M * H * sizeof(float));
+            auto out_grp = iearc::UsmBuffer::allocate(ctx, M * H * sizeof(float));
+
+            auto s_mk = iearc::UsmBuffer::allocate(ctx, max_mk * sizeof(std::int32_t), iearc::AllocKind::Device);
+            auto s_exp = iearc::UsmBuffer::allocate(ctx, max_tiles * sizeof(std::int32_t), iearc::AllocKind::Device);
+            auto s_st = iearc::UsmBuffer::allocate(ctx, max_tiles * sizeof(std::int32_t), iearc::AllocKind::Device);
+            auto s_len = iearc::UsmBuffer::allocate(ctx, max_tiles * sizeof(std::int32_t), iearc::AllocKind::Device);
+            auto s_cnt = iearc::UsmBuffer::allocate(ctx, sizeof(std::uint32_t), iearc::AllocKind::Device);
+            iearc::kernels::MoeGroupedScratch gscr{
+                s_mk.as<std::int32_t>(), s_exp.as<std::int32_t>(), s_st.as<std::int32_t>(),
+                s_len.as<std::int32_t>(), s_cnt.as<std::uint32_t>(), max_tiles
+            };
+
+            fill_det(x.as<float>(), M * H, 1.0f, 6101);
+            fill_det(res.as<float>(), M * H, 0.5f, 6102);
+            fill_det(gate_w.as<float>(), E * H, 0.25f, 6103);
+
+            iearc::TensorView Wg{}, Wu{}, Wd{};
+            std::vector<float> dummy_ref;
+            auto bg = make_q4_3d(ctx, E, inter, H, iearc::DType::Q4_ARC_G128, 6110, Wg, dummy_ref);
+            auto bu = make_q4_3d(ctx, E, inter, H, iearc::DType::Q4_ARC_G128, 6111, Wu, dummy_ref);
+            auto bd = make_q4_3d(ctx, E, H, inter, iearc::DType::Q4_ARC_G128, 6112, Wd, dummy_ref);
+
+            iearc::kernels::moe_router_topk_f32(
+                q, x.as<float>(), gate_w.as<float>(), topk_ids.as<std::int32_t>(),
+                topk_w.as<float>(), M, H, E, top_k, true, router_scratch.as<float>());
+
+            // Ungrouped reference
+            iearc::kernels::moe_gate_up_swiglu_q4_arc_f32(
+                q, x.as<float>(), Wg, Wu, topk_ids.as<std::int32_t>(), mid_ref.as<float>(),
+                M, top_k, inter, H, /*use_geglu=*/false);
+            iearc::kernels::moe_down_accumulate_q4_arc_f32(
+                q, mid_ref.as<float>(), Wd, topk_ids.as<std::int32_t>(), topk_w.as<float>(),
+                out_ref.as<float>(), M, top_k, H, inter, res.as<float>());
+
+            // Expert-Grouped prefill
+            iearc::kernels::moe_group_tokens_by_expert(
+                q, topk_ids.as<std::int32_t>(), M, top_k, E, gscr);
+            iearc::kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                q, x.as<float>(), Wg, Wu, gscr, mid_grp.as<float>(),
+                M, top_k, E, inter, H, /*use_geglu=*/false);
+            iearc::kernels::moe_grouped_down_scatter_q4_arc_f32(
+                q, mid_grp.as<float>(), Wd, topk_w.as<float>(), gscr,
+                out_grp.as<float>(), M, top_k, E, H, inter, res.as<float>());
+            q.wait_and_throw();
+
+            float max_mid_err = 0.0f, max_out_err = 0.0f;
+            for (std::size_t i = 0; i < max_mk * inter; ++i)
+                max_mid_err = std::max(max_mid_err, std::fabs(mid_grp.as<float>()[i] - mid_ref.as<float>()[i]));
+            for (std::size_t i = 0; i < M * H; ++i)
+                max_out_err = std::max(max_out_err, std::fabs(out_grp.as<float>()[i] - out_ref.as<float>()[i]));
+            std::cout << "[TEST] moe_grouped_prefill_M48 (SwiGLU G128) | mid_err=" << max_mid_err
+                      << " out_err=" << max_out_err << "\n";
+            REQUIRE(max_mid_err < 2e-2f && max_out_err < 2e-2f, "Expert-Grouped MoE prefill (SwiGLU G128) error too high");
+
+            // Also verify GeGLU + Q4_ARC_G32 (Gemma 4 grouped DPAS path!)
+            iearc::TensorView Wg32{}, Wu32{}, Wd32{};
+            auto bg32 = make_q4_3d(ctx, E, inter, H, iearc::DType::Q4_ARC_G32, 6120, Wg32, dummy_ref);
+            auto bu32 = make_q4_3d(ctx, E, inter, H, iearc::DType::Q4_ARC_G32, 6121, Wu32, dummy_ref);
+            auto bd32 = make_q4_3d(ctx, E, H, inter, iearc::DType::Q4_ARC_G32, 6122, Wd32, dummy_ref);
+            iearc::kernels::moe_gate_up_swiglu_q4_arc_f32(
+                q, x.as<float>(), Wg32, Wu32, topk_ids.as<std::int32_t>(), mid_ref.as<float>(),
+                M, top_k, inter, H, /*use_geglu=*/true);
+            iearc::kernels::moe_down_accumulate_q4_arc_f32(
+                q, mid_ref.as<float>(), Wd32, topk_ids.as<std::int32_t>(), topk_w.as<float>(),
+                out_ref.as<float>(), M, top_k, H, inter, res.as<float>());
+            iearc::kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                q, x.as<float>(), Wg32, Wu32, gscr, mid_grp.as<float>(),
+                M, top_k, E, inter, H, /*use_geglu=*/true);
+            iearc::kernels::moe_grouped_down_scatter_q4_arc_f32(
+                q, mid_grp.as<float>(), Wd32, topk_w.as<float>(), gscr,
+                out_grp.as<float>(), M, top_k, E, H, inter, res.as<float>());
+            q.wait_and_throw();
+
+            float g32_mid_err = 0.0f, g32_out_err = 0.0f;
+            for (std::size_t i = 0; i < max_mk * inter; ++i)
+                g32_mid_err = std::max(g32_mid_err, std::fabs(mid_grp.as<float>()[i] - mid_ref.as<float>()[i]));
+            for (std::size_t i = 0; i < M * H; ++i)
+                g32_out_err = std::max(g32_out_err, std::fabs(out_grp.as<float>()[i] - out_ref.as<float>()[i]));
+            std::cout << "[TEST] moe_grouped_prefill_M48 (GeGLU G32)  | mid_err=" << g32_mid_err
+                      << " out_err=" << g32_out_err << "\n";
+            REQUIRE(g32_mid_err < 2e-2f && g32_out_err < 2e-2f, "Expert-Grouped MoE prefill (GeGLU G32) error too high");
+        }
+
         // 2. Live Intel Arc B390 Benchmark: REAL Qwen3.5-35B-A3B / Qwen4-35B-A3B MoE shape!
         //    256 experts, top-8, hidden=2048, moe_inter=512 (Q4_ARC_G128 in USM Device)
         {
@@ -271,6 +370,81 @@ int main() {
                       << "  Total MoE Layer        : " << t_tot << " ms ("
                       << std::setprecision(1) << (active_bytes / (t_tot * 1e6)) << " GB/s active, "
                       << "40 layers = " << std::setprecision(2) << (40.0 * t_tot) << " ms!)\n";
+        }
+
+        // 3. Live Prefill M=128 Benchmark: Ungrouped vs Expert-Grouped (128x8, H=2048, inter=768, Q4_G128)
+        {
+            constexpr std::size_t M = 128, E = 128, top_k = 8, H = 2048, inter = 768;
+            const std::size_t max_mk = M * top_k;
+            const std::size_t max_tiles = std::min(max_mk, E + max_mk / iearc::kernels::MoeGroupedScratch::kTileT);
+            const std::size_t exps_bytes = iearc::tensor_storage_bytes(
+                iearc::DType::Q4_ARC_G128, static_cast<std::uint64_t>(E) * inter * H);
+
+            auto x = iearc::UsmBuffer::allocate(ctx, M * H * sizeof(float), iearc::AllocKind::Device);
+            auto topk_ids = iearc::UsmBuffer::allocate(ctx, max_mk * sizeof(std::int32_t), iearc::AllocKind::Shared);
+            auto topk_w = iearc::UsmBuffer::allocate(ctx, max_mk * sizeof(float), iearc::AllocKind::Shared);
+            for (std::size_t m = 0; m < M; ++m) {
+                for (std::size_t k = 0; k < top_k; ++k) {
+                    topk_ids.as<std::int32_t>()[m * top_k + k] = static_cast<std::int32_t>((m * 7 + k * 13) % E);
+                    topk_w.as<float>()[m * top_k + k] = 1.0f / static_cast<float>(top_k);
+                }
+            }
+            auto mid = iearc::UsmBuffer::allocate(ctx, max_mk * inter * sizeof(float), iearc::AllocKind::Device);
+            auto out = iearc::UsmBuffer::allocate(ctx, M * H * sizeof(float), iearc::AllocKind::Device);
+            auto wg_b = iearc::UsmBuffer::allocate(ctx, exps_bytes, iearc::AllocKind::Device);
+            auto wu_b = iearc::UsmBuffer::allocate(ctx, exps_bytes, iearc::AllocKind::Device);
+            auto wd_b = iearc::UsmBuffer::allocate(ctx, exps_bytes, iearc::AllocKind::Device);
+            q.memset(wg_b.data(), 0x88, exps_bytes);
+            q.memset(wu_b.data(), 0x88, exps_bytes);
+            q.memset(wd_b.data(), 0x88, exps_bytes);
+            q.memset(x.data(), 0, M * H * sizeof(float));
+
+            auto s_mk = iearc::UsmBuffer::allocate(ctx, max_mk * sizeof(std::int32_t), iearc::AllocKind::Device);
+            auto s_exp = iearc::UsmBuffer::allocate(ctx, max_tiles * sizeof(std::int32_t), iearc::AllocKind::Device);
+            auto s_st = iearc::UsmBuffer::allocate(ctx, max_tiles * sizeof(std::int32_t), iearc::AllocKind::Device);
+            auto s_len = iearc::UsmBuffer::allocate(ctx, max_tiles * sizeof(std::int32_t), iearc::AllocKind::Device);
+            auto s_cnt = iearc::UsmBuffer::allocate(ctx, sizeof(std::uint32_t), iearc::AllocKind::Device);
+            iearc::kernels::MoeGroupedScratch gscr{
+                s_mk.as<std::int32_t>(), s_exp.as<std::int32_t>(), s_st.as<std::int32_t>(),
+                s_len.as<std::int32_t>(), s_cnt.as<std::uint32_t>(), max_tiles
+            };
+            q.wait_and_throw();
+
+            iearc::TensorView Wg{"g", iearc::DType::Q4_ARC_G128, 3, {E, inter, H, 1}, wg_b.data(), exps_bytes};
+            iearc::TensorView Wu{"u", iearc::DType::Q4_ARC_G128, 3, {E, inter, H, 1}, wu_b.data(), exps_bytes};
+            iearc::TensorView Wd{"d", iearc::DType::Q4_ARC_G128, 3, {E, H, inter, 1}, wd_b.data(), exps_bytes};
+
+            // Warmup both
+            iearc::kernels::moe_gate_up_swiglu_q4_arc_f32(q, x.as<float>(), Wg, Wu, topk_ids.as<std::int32_t>(), mid.as<float>(), M, top_k, inter, H);
+            iearc::kernels::moe_down_accumulate_q4_arc_f32(q, mid.as<float>(), Wd, topk_ids.as<std::int32_t>(), topk_w.as<float>(), out.as<float>(), M, top_k, H, inter, x.as<float>());
+            iearc::kernels::moe_group_tokens_by_expert(q, topk_ids.as<std::int32_t>(), M, top_k, E, gscr);
+            iearc::kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(q, x.as<float>(), Wg, Wu, gscr, mid.as<float>(), M, top_k, E, inter, H);
+            iearc::kernels::moe_grouped_down_scatter_q4_arc_f32(q, mid.as<float>(), Wd, topk_w.as<float>(), gscr, out.as<float>(), M, top_k, E, H, inter, x.as<float>());
+            q.wait_and_throw();
+
+            constexpr int kIters = 10;
+            const auto u0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i) {
+                iearc::kernels::moe_gate_up_swiglu_q4_arc_f32(q, x.as<float>(), Wg, Wu, topk_ids.as<std::int32_t>(), mid.as<float>(), M, top_k, inter, H);
+                iearc::kernels::moe_down_accumulate_q4_arc_f32(q, mid.as<float>(), Wd, topk_ids.as<std::int32_t>(), topk_w.as<float>(), out.as<float>(), M, top_k, H, inter, x.as<float>());
+            }
+            q.wait_and_throw();
+            const double ungrouped_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - u0).count() / kIters;
+
+            const auto g0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i) {
+                iearc::kernels::moe_group_tokens_by_expert(q, topk_ids.as<std::int32_t>(), M, top_k, E, gscr);
+                iearc::kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(q, x.as<float>(), Wg, Wu, gscr, mid.as<float>(), M, top_k, E, inter, H);
+                iearc::kernels::moe_grouped_down_scatter_q4_arc_f32(q, mid.as<float>(), Wd, topk_w.as<float>(), gscr, out.as<float>(), M, top_k, E, H, inter, x.as<float>());
+            }
+            q.wait_and_throw();
+            const double grouped_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count() / kIters;
+
+            std::cout << "\n=== Prefill M=128 MoE Benchmark (128x8, H=2048, inter=768) ===\n"
+                      << std::fixed << std::setprecision(2)
+                      << "  Ungrouped MoE Layer : " << ungrouped_ms << " ms\n"
+                      << "  Grouped MoE Layer   : " << grouped_ms << " ms ("
+                      << (ungrouped_ms / grouped_ms) << "x speedup!)\n";
         }
 
         std::cout << "\nALL PHASE-6B MoE KERNEL TESTS PASSED.\n";

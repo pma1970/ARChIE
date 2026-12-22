@@ -79,4 +79,57 @@ sycl::event moe_add_gated_shared_expert_f32(
     std::size_t M,
     std::size_t hidden_size);
 
+// Pre-allocated tiny VRAM scratch (~16 KiB) for zero-CPU-sync Expert-Grouped MoE Prefill.
+struct MoeGroupedScratch {
+    static constexpr std::size_t kTileT = 16;  // Matches 2x Intel Xe2 DPAS kTM=8 tiles!
+    std::int32_t* sorted_mk = nullptr;    // Device [max_M * top_k]
+    std::int32_t* tile_expert = nullptr;  // Device [max_tiles]
+    std::int32_t* tile_start = nullptr;   // Device [max_tiles]
+    std::int32_t* tile_len = nullptr;     // Device [max_tiles]
+    std::uint32_t* tile_count = nullptr;  // Device [1]
+    std::size_t max_tiles = 0;
+};
+
+// Stage 0 (100% GPU, zero CPU sync): buckets M*top_k routing pairs by expert into compact
+// tiles of up to kTileT=8 tokens sharing the same expert weights!
+sycl::event moe_group_tokens_by_expert(
+    sycl::queue& q,
+    const std::int32_t* topk_ids,  // [M, top_k]
+    std::size_t M,
+    std::size_t top_k,
+    std::size_t n_experts,
+    const MoeGroupedScratch& scratch);
+
+// Stage 1: Expert-Grouped Gate+Up+SwiGLU/GeGLU prefill kernel:
+// Reads W_gate[e] and W_up[e] ONCE from DRAM per tile of up to 8 tokens (4x-7x less weight traffic!).
+sycl::event moe_grouped_gate_up_swiglu_q4_arc_f32(
+    sycl::queue& q,
+    const float* x_norm,
+    const TensorView& W_gate_exps,
+    const TensorView& W_up_exps,
+    const MoeGroupedScratch& scratch,
+    float* out_mid,
+    std::size_t M,
+    std::size_t top_k,
+    std::size_t n_experts,
+    std::size_t moe_inter,
+    std::size_t hidden_size,
+    bool use_geglu = false);
+
+// Stage 2: Expert-Grouped Down projection + weighted atomic scatter + optional residual:
+// Reads W_down[e] ONCE from DRAM per tile of up to 8 tokens!
+sycl::event moe_grouped_down_scatter_q4_arc_f32(
+    sycl::queue& q,
+    const float* mid,
+    const TensorView& W_down_exps,
+    const float* topk_weights,
+    const MoeGroupedScratch& scratch,
+    float* out,
+    std::size_t M,
+    std::size_t top_k,
+    std::size_t n_experts,
+    std::size_t hidden_size,
+    std::size_t moe_inter,
+    const float* residual = nullptr);
+
 }  // namespace iearc::kernels

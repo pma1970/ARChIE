@@ -217,7 +217,7 @@ echo   %C_MUT%------------------------------------------------------------------
 echo.
 
 if "%IEARC_DRY_RUN%"=="1" (
-    echo [DRY-RUN] "%SERVER_EXE%" --model "%SEL_PATH%" --model-id "%SEL_ID%" --host 127.0.0.1 --port %PORT% --max-seq %MAX_SEQ% --chunk 128 %THINK_OPT% %TUI_OPT% %EXTRA_ARGS%
+    echo [DRY-RUN] "%SERVER_EXE%" --model "%SEL_PATH%" --model-id "%SEL_ID%" --host 127.0.0.1 --port %PORT% --max-seq %MAX_SEQ% --chunk 256 %THINK_OPT% %TUI_OPT% %EXTRA_ARGS%
     exit /b 0
 )
 
@@ -227,7 +227,7 @@ if "%IEARC_DRY_RUN%"=="1" (
   --host 127.0.0.1 ^
   --port %PORT% ^
   --max-seq %MAX_SEQ% ^
-  --chunk 128 ^
+  --chunk 256 ^
   %THINK_OPT% ^
   %TUI_OPT% ^
   %EXTRA_ARGS%

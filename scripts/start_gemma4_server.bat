@@ -10,5 +10,5 @@ set "REPO=%~dp0.."
   --port 8080 ^
   --max-seq 65536 ^
   --max-tokens 16384 ^
-  --chunk 128 ^
+  --chunk 256 ^
   --tui %*

@@ -256,19 +256,21 @@ int main(int argc, char** argv) {
 
         // 1. Prefill + TTFT measurement
         const auto t_prefill_start = std::chrono::steady_clock::now();
-        const float* logits = has_vision
+        (void)(has_vision
             ? model.forward_multimodal(
                   prompt_tokens.data(), custom_embds.data(), custom_mask.data(), prompt_tokens.size(), state,
                   mrope_pos.data())
-            : model.forward(prompt_tokens.data(), prompt_tokens.size(), state);
+            : model.forward(prompt_tokens.data(), prompt_tokens.size(), state));
         if (has_vision) {
             state.set_mrope_pos_delta(mrope_delta);
         }
         if (debug_mode) {
+            std::vector<float> host_logits;
+            model.copy_logits_to_host(host_logits, 1);
             std::vector<std::pair<float, std::int32_t>> top;
             top.reserve(model.config().vocab_size);
             for (std::size_t i = 0; i < model.config().vocab_size; ++i) {
-                top.emplace_back(logits[i], static_cast<std::int32_t>(i));
+                top.emplace_back(host_logits[i], static_cast<std::int32_t>(i));
             }
             std::partial_sort(top.begin(), top.begin() + 8, top.end(),
                               [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -279,7 +281,7 @@ int main(int argc, char** argv) {
                           << " tok='" << tokenizer.decode_token(top[k].second, false) << "'\n";
             }
         }
-        std::int32_t next_tok = sampler.sample(logits, model.config().vocab_size, &prompt_tokens);
+        std::int32_t next_tok = model.sample_logits(sampler, &prompt_tokens);
         const auto t_prefill_end = std::chrono::steady_clock::now();
         const double prefill_ms =
             std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
@@ -299,7 +301,6 @@ int main(int argc, char** argv) {
 
         std::vector<std::int32_t> draft_toks;
         std::vector<std::int32_t> verify_batch;
-        const std::size_t vocab_size = model.config().vocab_size;
 
         while (static_cast<int>(generated.size()) < max_tokens &&
                !g_abort.load(std::memory_order_relaxed)) {
@@ -321,7 +322,7 @@ int main(int argc, char** argv) {
                     verify_batch.insert(verify_batch.end(), draft_toks.begin(), draft_toks.end());
 
                     const std::size_t start_seq = state.seq_len();
-                    const float* multi_logits = model.forward_verify(
+                    (void)model.forward_verify(
                         verify_batch.data(), verify_batch.size(), state, spec_ckpt.get());
 
                     ++spec_stats.verify_steps;
@@ -330,8 +331,7 @@ int main(int argc, char** argv) {
                     std::size_t n_accepted = 0;
                     std::int32_t bonus_tok = -1;
                     for (std::size_t i = 0; i < max_allowed_draft; ++i) {
-                        const std::int32_t target =
-                            sampler.sample(multi_logits + i * vocab_size, vocab_size, &recent);
+                        const std::int32_t target = model.sample_logits(sampler, &recent, i);
                         if (target == draft_toks[i]) {
                             ++n_accepted;
                             ++spec_stats.accepted_tokens;
@@ -351,8 +351,7 @@ int main(int argc, char** argv) {
                     if (!tokenizer.is_eos(next_tok)) {
                         if (n_accepted == max_allowed_draft) {
                             // All draft tokens accepted! Sample bonus token from last logit row; ZERO rollback!
-                            bonus_tok = sampler.sample(
-                                multi_logits + max_allowed_draft * vocab_size, vocab_size, &recent);
+                            bonus_tok = model.sample_logits(sampler, &recent, max_allowed_draft);
                         } else {
                             // Roll back SSM & Conv1D states to checkpoint[n_accepted] (state after start_seq + n_accepted + 1)
                             spec_ckpt->restore_step(
@@ -372,8 +371,8 @@ int main(int argc, char** argv) {
                 ++spec_stats.fallback_m1_steps;
             }
 
-            logits = model.forward(&next_tok, 1, state);
-            next_tok = sampler.sample(logits, vocab_size, &recent);
+            (void)model.forward(&next_tok, 1, state);
+            next_tok = model.sample_logits(sampler, &recent);
             if (tokenizer.is_eos(next_tok)) break;
 
             generated.push_back(next_tok);

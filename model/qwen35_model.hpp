@@ -7,6 +7,7 @@
 #include "model/ple_sidecar.hpp"
 #include "model/q4arc_loader.hpp"
 #include "runtime/kv_state.hpp"
+#include "runtime/sampler.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -138,14 +139,26 @@ public:
     std::size_t mmap_moe_layers() const noexcept { return mmap_moe_layers_; }
     std::size_t max_prefill_chunk() const noexcept { return max_prefill_chunk_; }
 
-    // Runs a chunked prefill or single-token decode forward pass and returns a host-readable
-    // pointer to the last token's logits [vocab_size] (zero-copy USM Shared buffer).
+    // Runs a chunked prefill or single-token decode forward pass and computes logits in VRAM
+    // (when `compute_logits == true`). Use `sample_logits()` for fast zero-copy GPU argmax/top-k
+    // sampling, or `copy_logits_to_host()` if raw FP32 host logits are needed.
     // If `on_chunk_done` returns false between prefill chunks, aborts early and returns nullptr.
     const float* forward(
         const std::int32_t* token_ids,
         std::size_t n_tokens,
         HybridSequenceState& state,
-        const std::function<bool()>& on_chunk_done = {});
+        const std::function<bool()>& on_chunk_done = {},
+        bool compute_logits = true);
+
+    // Fast GPU Argmax / Threshold-Filtered Candidate Sampler directly on VRAM logits_buf_!
+    // Eliminates 1 MB D2H copy + CPU full-vocab scan (~6-8 ms/tok -> <0.15 ms/tok).
+    std::int32_t sample_logits(
+        Sampler& sampler,
+        const std::vector<std::int32_t>* recent_tokens = nullptr,
+        std::size_t row = 0);
+
+    // Copies `n_rows * vocab_size` logits from VRAM logits_buf_ into `dst_host` (for --debug/tests).
+    void copy_logits_to_host(std::vector<float>& dst_host, std::size_t n_rows = 1);
 
     // Multimodal chunked prefill: tokens where `is_custom_mask[t] != 0` inject
     // `custom_embd_override + t * hidden_size` directly in place of `token_embd[token_ids[t]]`
@@ -359,6 +372,23 @@ private:
     UsmBuffer flash_p_m_;
     UsmBuffer flash_p_l_;
     kernels::FlashDecodeScratch flash_scratch_{};
+
+    // Fast GPU Logit Argmax / Adaptive Histogram Filter scratch buffers (Device atomics only!)
+    static constexpr std::size_t kGpuSampleMaxCands = 4096;
+    UsmBuffer sample_blk_max_;       // Device [64] float
+    UsmBuffer sample_blk_id_;        // Device [64] int32
+    UsmBuffer sample_hist_;          // Device [128] uint32
+    UsmBuffer sample_dev_cand_vals_; // Device [kGpuSampleMaxCands] float
+    UsmBuffer sample_dev_cand_ids_;  // Device [kGpuSampleMaxCands] int32
+    UsmBuffer sample_dev_cand_cnt_;  // Device [1] uint32
+    UsmBuffer sample_chosen_cut_;    // Device [1] float
+    UsmBuffer sample_out_max_;       // Shared [1] float
+    UsmBuffer sample_out_argmax_;    // Shared [1] int32
+    UsmBuffer sample_cand_count_;    // Shared [1] uint32
+    UsmBuffer sample_pen_ids_;       // Shared (resized lazily when penalties active)
+    std::size_t sample_pen_cap_ = 0;
+    std::vector<std::uint8_t> sample_seen_host_;
+    std::vector<float> logits_host_fallback_;
 };
 
 }  // namespace iearc

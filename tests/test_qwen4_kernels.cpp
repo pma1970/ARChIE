@@ -2,6 +2,7 @@
 #include "core/memory.hpp"
 #include "kernels/attention_sycl.hpp"
 #include "kernels/deltanet_sycl.hpp"
+#include "kernels/gemv_q4_sycl.hpp"
 #include "kernels/qwen4_sycl.hpp"
 #include "model/ple_sidecar.hpp"
 
@@ -500,6 +501,64 @@ int main() {
             std::cout << "[TEST] QSA Indexer + Sparse GQA | k_pool_err=" << max_pool_err
                       << " sparse_prefill=" << e_pre << " sparse_splitkv_decode=" << e_dec << "\n";
             REQUIRE(e_pre < 1e-4f && e_dec < 1e-4f, "QSA sparse GQA error vs CPU FP32");
+        }
+
+        // 6. Test Fused M=1 Qwen4 mHC Down+Split+SiLU & Up+PreGate+Mean vs unfused reference
+        {
+            constexpr std::size_t HC = 4, H = 256, LR = 128, HC_DIM = HC * H;
+            auto xn = iearc::UsmBuffer::allocate(ctx, HC_DIM * sizeof(float));
+            fill_det(xn.as<float>(), HC_DIM, 0.5f, 601);
+
+            auto make_q8 = [&](std::size_t rows, std::size_t cols, std::uint32_t seed, iearc::TensorView& tv) {
+                const std::size_t n = rows * cols;
+                const std::size_t sc_c = n / 32;
+                auto buf = iearc::UsmBuffer::allocate(ctx, n + sc_c * sizeof(sycl::half));
+                auto* qs = buf.as<std::int8_t>();
+                auto* sc = reinterpret_cast<sycl::half*>(qs + n);
+                for (std::size_t g = 0; g < sc_c; ++g) {
+                    sc[g] = sycl::half(0.01f + 0.002f * static_cast<float>((g + seed) % 7));
+                    for (std::size_t j = 0; j < 32; ++j) {
+                        qs[g * 32 + j] = static_cast<std::int8_t>(static_cast<int>((g * 29 + j * 13 + seed) % 121) - 60);
+                    }
+                }
+                tv.data = buf.data();
+                tv.dtype = iearc::DType::Q8_ARC_G32;
+                tv.ndim = 2;
+                tv.byte_size = n + sc_c * sizeof(sycl::half);
+                tv.shape = {rows, cols, 1, 1};
+                return buf;
+            };
+
+            iearc::TensorView tv_dn, tv_up;
+            auto b_dn = make_q8(LR + HC, HC_DIM, 11, tv_dn);
+            auto b_up = make_q8(HC_DIM, LR, 22, tv_up);
+
+            auto lo_inj = iearc::UsmBuffer::allocate(ctx, (LR + HC) * sizeof(float));
+            auto lo_ref = iearc::UsmBuffer::allocate(ctx, LR * sizeof(float));
+            auto inj_ref = iearc::UsmBuffer::allocate(ctx, HC * sizeof(float));
+            auto gate_ref = iearc::UsmBuffer::allocate(ctx, HC_DIM * sizeof(float));
+            auto mix_ref = iearc::UsmBuffer::allocate(ctx, H * sizeof(float));
+
+            iearc::kernels::gemv_q8_arc_f32(q, xn.as<float>(), tv_dn, lo_inj.as<float>(), LR + HC, HC_DIM);
+            iearc::kernels::hc_split_scale_silu_f32(q, lo_inj.as<float>(), lo_ref.as<float>(), inj_ref.as<float>(), 1, LR, HC);
+            iearc::kernels::gemv_q8_arc_f32(q, lo_ref.as<float>(), tv_up, gate_ref.as<float>(), HC_DIM, LR);
+            iearc::kernels::hc_pre_gate_mean_f32(q, xn.as<float>(), gate_ref.as<float>(), mix_ref.as<float>(), 1, HC, H);
+
+            auto lo_fused = iearc::UsmBuffer::allocate(ctx, LR * sizeof(float));
+            auto inj_fused = iearc::UsmBuffer::allocate(ctx, HC * sizeof(float));
+            auto mix_fused = iearc::UsmBuffer::allocate(ctx, H * sizeof(float));
+
+            iearc::kernels::hc_down_split_silu_m1_f32(
+                q, xn.as<float>(), tv_dn, lo_fused.as<float>(), inj_fused.as<float>(), LR, HC, HC_DIM);
+            iearc::kernels::hc_up_pre_gate_mean_m1_f32(
+                q, lo_fused.as<float>(), tv_up, xn.as<float>(), mix_fused.as<float>(), HC, H, LR);
+            q.wait_and_throw();
+
+            const float e_lo = max_abs_diff(lo_fused.as<float>(), lo_ref.as<float>(), LR);
+            const float e_inj = max_abs_diff(inj_fused.as<float>(), inj_ref.as<float>(), HC);
+            const float e_mix = max_abs_diff(mix_fused.as<float>(), mix_ref.as<float>(), H);
+            std::cout << "[TEST] Fused mHC M=1 | lo_err=" << e_lo << " inj_err=" << e_inj << " mix_err=" << e_mix << "\n";
+            REQUIRE(e_lo < 1e-4f && e_inj < 1e-4f && e_mix < 1e-4f, "Fused mHC M=1 mismatch");
         }
 
         std::cout << "\nALL QWEN4 (qwen4exp) KERNEL TESTS PASSED.\n";

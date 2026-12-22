@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/tensor.hpp"
+
 #include <sycl/sycl.hpp>
 
 #include <cstddef>
@@ -49,6 +51,32 @@ sycl::event hc_pre_gate_mean_f32(
     std::size_t M,
     std::size_t hc,
     std::size_t H);
+
+// Fused M=1 Qwen4 mHC Down+Split+Scale+SiLU (Q8_ARC_G32 or Q4_ARC_G32/G128):
+//   Eliminates hc_lo_inj buffer + hc_split_scale_silu_f32 launch (81 launches/token saved!).
+sycl::event hc_down_split_silu_m1_f32(
+    sycl::queue& q,
+    const float* xn,
+    const TensorView& W_down,
+    float* lo_out,
+    float* inject_out,  // nullable when W_down has only low_rank rows (output head)
+    std::size_t low_rank,
+    std::size_t hc,
+    std::size_t hc_dim);
+
+// Fused M=1 Qwen4 mHC Up+PreGate+StreamMean (Q8_ARC_G32 or Q4_ARC_G32/G128):
+//   Computes gate[s, d] = dot(W_up[s*H + d, :], lo[:]) and directly outputs
+//   mixed[d] = (1 / hc) * sum_{s=0..hc-1} (xn[s*H + d] * sigmoid(gate[s, d])).
+//   Eliminates hc_gate buffer (5.2 MB/token DRAM traffic) + 81 launches/token!
+sycl::event hc_up_pre_gate_mean_m1_f32(
+    sycl::queue& q,
+    const float* lo,
+    const TensorView& W_up,
+    const float* xn,
+    float* mixed,
+    std::size_t hc,
+    std::size_t H,
+    std::size_t low_rank);
 
 // Fused HC post-combine (matches ggml_dsv4_hc_post):
 //   res_hc[m, s, d] += (2.0f * sigmoid(inject[m, s])) * block_out[m, d]

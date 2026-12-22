@@ -1,12 +1,29 @@
 #include "core/device_context.hpp"
 #include "core/log.hpp"
 
+#include <cstdlib>
 #include <sstream>
 #include <stdexcept>
 
 namespace iearc {
 
 namespace {
+
+bool env_flag_enabled(const char* name) {
+#ifdef _WIN32
+    char* val = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&val, &len, name) == 0 && val != nullptr) {
+        const bool set = (val[0] != '\0' && val[0] != '0');
+        std::free(val);
+        return set;
+    }
+    return false;
+#else
+    const char* val = std::getenv(name);
+    return val != nullptr && val[0] != '\0' && val[0] != '0';
+#endif
+}
 
 std::string backend_name(sycl::backend b) {
     switch (b) {
@@ -20,7 +37,27 @@ std::string backend_name(sycl::backend b) {
     }
 }
 
-sycl::property_list make_queue_props(bool enable_profiling) {
+sycl::property_list make_queue_props(const sycl::device& dev, bool enable_profiling, bool& used_imm_cl) {
+    used_imm_cl = false;
+    const bool is_l0 = (dev.get_backend() == sycl::backend::ext_oneapi_level_zero);
+#ifdef SYCL_EXT_INTEL_QUEUE_IMMEDIATE_COMMAND_LIST
+    if (is_l0 && !env_flag_enabled("IEARC_NO_IMM_CL")) {
+        used_imm_cl = true;
+        if (enable_profiling) {
+            return sycl::property_list{
+                sycl::property::queue::in_order{},
+                sycl::property::queue::enable_profiling{},
+                sycl::ext::intel::property::queue::immediate_command_list{}
+            };
+        }
+        return sycl::property_list{
+            sycl::property::queue::in_order{},
+            sycl::ext::intel::property::queue::immediate_command_list{}
+        };
+    }
+#else
+    (void)is_l0;
+#endif
     if (enable_profiling) {
         return sycl::property_list{
             sycl::property::queue::in_order{},
@@ -30,14 +67,33 @@ sycl::property_list make_queue_props(bool enable_profiling) {
     return sycl::property_list{sycl::property::queue::in_order{}};
 }
 
+sycl::queue create_queue_with_fallback(const sycl::device& dev, bool enable_profiling, bool& used_imm_cl) {
+    try {
+        return sycl::queue(dev, make_queue_props(dev, enable_profiling, used_imm_cl));
+    } catch (const sycl::exception&) {
+        used_imm_cl = false;
+        if (enable_profiling) {
+            return sycl::queue(dev, sycl::property_list{
+                sycl::property::queue::in_order{},
+                sycl::property::queue::enable_profiling{}
+            });
+        }
+        return sycl::queue(dev, sycl::property_list{sycl::property::queue::in_order{}});
+    }
+}
+
 }  // namespace
 
 DeviceContext::DeviceContext(bool enable_profiling, bool prefer_level_zero)
     : device_(pick_device(prefer_level_zero)),
-      queue_(device_, make_queue_props(enable_profiling)),
+      queue_(device_, sycl::property_list{sycl::property::queue::in_order{}}),
       info_(query_info(device_)) {
+    bool used_imm_cl = false;
+    queue_ = create_queue_with_fallback(device_, enable_profiling, used_imm_cl);
     std::ostringstream oss;
-    oss << "Selected " << info_.name << " [" << info_.backend << ", driver " << info_.driver_version
+    oss << "Selected " << info_.name << " [" << info_.backend
+        << (used_imm_cl ? ", immediate_cl" : "")
+        << ", driver " << info_.driver_version
         << ", " << info_.max_compute_units << " CU, SLM " << format_bytes(info_.local_mem_size)
         << ", GlobalMem " << format_bytes(info_.global_mem_size) << "]";
     log_msg(LogLevel::Info, "device", oss.str());

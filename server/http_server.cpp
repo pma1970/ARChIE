@@ -482,8 +482,13 @@ void LocalOpenAIServer::warmup_gpu() {
     state_->clear(ctx_.queue());
     const std::int32_t dummy_prefill[2] = {1, 2};
     model_->forward(dummy_prefill, 2, *state_);
+    ctx_.sync();
     const std::int32_t dummy_decode = 3;
     model_->forward(&dummy_decode, 1, *state_);
+    SamplingParams warm_sp{};
+    warm_sp.temperature = 0.7f;
+    Sampler warm_sampler(warm_sp);
+    (void)model_->sample_logits(warm_sampler);
     state_->clear(ctx_.queue());
     ctx_.sync();
 
@@ -859,7 +864,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             }
                             if (matches) {
                                 const float* sys_ok = model_->forward(
-                                    sys_toks.data(), sys_toks.size(), *state_, keepalive_and_check);
+                                    sys_toks.data(), sys_toks.size(), *state_, keepalive_and_check, /*compute_logits=*/false);
                                 if (sys_ok != nullptr) {
                                     prefix_cache_->save(ctx_.queue(), sys_toks, *state_);
                                     cached_prefix = sys_toks.size();
@@ -912,7 +917,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     state_->set_mrope_pos_delta(mrope_delta);
                 }
                 Sampler sampler(sp);
-                std::int32_t next_tok = sampler.sample(logits, model_->config().vocab_size, &prompt_tokens);
+                std::int32_t next_tok = model_->sample_logits(sampler, &prompt_tokens);
                 const auto t_prefill_end = std::chrono::steady_clock::now();
                 const double ttft_ms =
                     std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
@@ -982,7 +987,6 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const auto t_decode_start = std::chrono::steady_clock::now();
                 std::size_t n_gen = 0;
                 std::vector<std::int32_t> recent = prompt_tokens;
-                const std::size_t vocab_size = model_->config().vocab_size;
 
                 const bool use_spec = cfg_.enable_speculative && spec_ckpt_ != nullptr;
                 NGramDrafter drafter(/*max_draft=*/4, /*min_ngram=*/2, /*max_ngram=*/4);
@@ -1074,7 +1078,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             }
                             if (!keep_going) break;
                             logits = model_->forward(inject.data(), inject.size(), *state_);
-                            next_tok = sampler.sample(logits, vocab_size, &recent);
+                            next_tok = model_->sample_logits(sampler, &recent);
                             keep_going = emit_single_token(next_tok);
                             continue;
                         }
@@ -1096,7 +1100,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             verify_batch.insert(verify_batch.end(), draft_toks.begin(), draft_toks.end());
 
                             const std::size_t start_seq = state_->seq_len();
-                            const float* multi_logits = model_->forward_verify(
+                            (void)model_->forward_verify(
                                 verify_batch.data(), verify_batch.size(), *state_, spec_ckpt_.get());
 
                             ++spec_stats.verify_steps;
@@ -1105,8 +1109,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             std::size_t n_acc = 0;
                             std::int32_t bonus_tok = -1;
                             for (std::size_t i = 0; i < max_allowed; ++i) {
-                                const std::int32_t target =
-                                    sampler.sample(multi_logits + i * vocab_size, vocab_size, &recent);
+                                const std::int32_t target = model_->sample_logits(sampler, &recent, i);
                                 if (target == draft_toks[i]) {
                                     ++n_acc;
                                     ++spec_stats.accepted_tokens;
@@ -1122,8 +1125,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
 
                             if (keep_going) {
                                 if (n_acc == max_allowed) {
-                                    bonus_tok = sampler.sample(
-                                        multi_logits + max_allowed * vocab_size, vocab_size, &recent);
+                                    bonus_tok = model_->sample_logits(sampler, &recent, max_allowed);
                                 } else {
                                     spec_ckpt_->restore_step(
                                         ctx_.queue(), n_acc, *state_, start_seq + n_acc + 1);
@@ -1140,7 +1142,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     }
 
                     logits = model_->forward(&next_tok, 1, *state_);
-                    next_tok = sampler.sample(logits, vocab_size, &recent);
+                    next_tok = model_->sample_logits(sampler, &recent);
                     keep_going = emit_single_token(next_tok);
                 }
 

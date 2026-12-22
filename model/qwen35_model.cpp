@@ -927,7 +927,7 @@ Qwen35Model::Qwen35Model(
     ffn_gate_buf_ = UsmBuffer::allocate(ctx_, M * ffn_scratch_dim * sizeof(float), AllocKind::Device, tracker, "ffn_gate");
     ffn_up_buf_ = UsmBuffer::allocate(ctx_, M * ffn_scratch_dim * sizeof(float), AllocKind::Device, tracker, "ffn_up");
     logits_buf_ = UsmBuffer::allocate(
-        ctx_, kMaxVerifyTokens * cfg_.vocab_size * sizeof(float), AllocKind::Shared, tracker, "logits");
+        ctx_, kMaxVerifyTokens * cfg_.vocab_size * sizeof(float), AllocKind::Device, tracker, "logits");
 
     if (cfg_.is_moe()) {
         moe_router_logits_ = UsmBuffer::allocate(
@@ -997,6 +997,20 @@ Qwen35Model::Qwen35Model(
     flash_scratch_ = kernels::FlashDecodeScratch{
         flash_p_out_.as<float>(), flash_p_m_.as<float>(), flash_p_l_.as<float>(), kFlashMaxSplits
     };
+
+    sample_blk_max_ = UsmBuffer::allocate(ctx_, 64 * sizeof(float), AllocKind::Device, tracker, "s_blk_max");
+    sample_blk_id_ = UsmBuffer::allocate(ctx_, 64 * sizeof(std::int32_t), AllocKind::Device, tracker, "s_blk_id");
+    sample_hist_ = UsmBuffer::allocate(ctx_, 128 * sizeof(std::uint32_t), AllocKind::Device, tracker, "s_hist");
+    // Candidates are written ONCE per WG (after SLM gather + Device atomic!) into Shared -> single sync!
+    sample_dev_cand_vals_ = UsmBuffer::allocate(
+        ctx_, kGpuSampleMaxCands * sizeof(float), AllocKind::Shared, tracker, "s_cand_v");
+    sample_dev_cand_ids_ = UsmBuffer::allocate(
+        ctx_, kGpuSampleMaxCands * sizeof(std::int32_t), AllocKind::Shared, tracker, "s_cand_id");
+    sample_dev_cand_cnt_ = UsmBuffer::allocate(ctx_, sizeof(std::uint32_t), AllocKind::Device, tracker, "s_dcand_n");
+    sample_chosen_cut_ = UsmBuffer::allocate(ctx_, sizeof(float), AllocKind::Device, tracker, "s_cut");
+    sample_out_max_ = UsmBuffer::allocate(ctx_, sizeof(float), AllocKind::Shared, tracker, "s_out_max");
+    sample_out_argmax_ = UsmBuffer::allocate(ctx_, sizeof(std::int32_t), AllocKind::Shared, tracker, "s_out_id");
+    sample_cand_count_ = UsmBuffer::allocate(ctx_, sizeof(std::uint32_t), AllocKind::Shared, tracker, "s_cand_n");
 
     ctx_.sync();
 
@@ -1136,6 +1150,17 @@ void Qwen35Model::forward_chunk(
                           float* out_inject,
                           std::size_t cur_m) {
         kernels::hc_grouped_rmsnorm_f32(q, src_hc, w_norm.ptr<float>(), hc_xn, cur_m, hc, H, cfg_.rms_eps);
+        const TensorView& w_dn = (w_down_inj.data != nullptr) ? w_down_inj : w_down_only;
+        const bool can_fuse_m1 = (cur_m == 1) &&
+            (is_q8_dtype(w_dn.dtype) || is_q4_dtype(w_dn.dtype)) &&
+            (is_q8_dtype(w_up.dtype) || is_q4_dtype(w_up.dtype)) &&
+            ((hc_dim % 128) == 0) && ((hc_lr % 128) == 0);
+        if (can_fuse_m1) {
+            kernels::hc_down_split_silu_m1_f32(
+                q, hc_xn, w_dn, hc_lo, (w_down_inj.data != nullptr) ? out_inject : nullptr, hc_lr, hc, hc_dim);
+            kernels::hc_up_pre_gate_mean_m1_f32(q, hc_lo, w_up, hc_xn, out_mixed, hc, H, hc_lr);
+            return;
+        }
         if (w_down_inj.data != nullptr) {
             linear_f32(q, hc_xn, w_down_inj, hc_lo_inj, cur_m, hc_lr + hc, hc_dim);
             kernels::hc_split_scale_silu_f32(q, hc_lo_inj, hc_lo, out_inject, cur_m, hc_lr, hc);
@@ -1178,9 +1203,16 @@ void Qwen35Model::forward_chunk(
                 checkpoints ? checkpoints->ple_conv_history() : nullptr);
         }
 
+        const bool fuse_qkv_m1 =
+            !is_q4 && lw.is_full_attn && M == 1 &&
+            (is_q4_dtype(lw.attn_q.dtype) || is_q8_dtype(lw.attn_q.dtype)) &&
+            lw.attn_k.dtype == lw.attn_q.dtype &&
+            lw.attn_v.dtype == lw.attn_q.dtype &&
+            !cfg_.has_qsa();
+
         if (is_q4) {
             run_hc_mix(res_hc, lw.hc_attn_norm, lw.hc_attn_down_inject, TensorView{}, lw.hc_attn_up, x_norm, hc_inject, M);
-        } else {
+        } else if (!fuse_qkv_m1) {
             kernels::rmsnorm_f32(q, x, lw.attn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
         }
 
@@ -1188,9 +1220,15 @@ void Qwen35Model::forward_chunk(
             float* k_buf = kv_or_z;
             float* v_buf = kv_or_z + M * kv_dim;
 
-            linear_f32(q, x_norm, lw.attn_q, q_or_qkv, M, q_proj_dim, H);
-            linear_f32(q, x_norm, lw.attn_k, k_buf, M, kv_dim, H);
-            linear_f32(q, x_norm, lw.attn_v, v_buf, M, kv_dim, H);
+            if (fuse_qkv_m1) {
+                kernels::rmsnorm_qkv_q4_arc_f32(
+                    q, x, lw.attn_norm.ptr<float>(), lw.attn_q, lw.attn_k, &lw.attn_v,
+                    q_or_qkv, k_buf, v_buf, q_proj_dim, kv_dim, kv_dim, H, cfg_.rms_eps, 0.0f);
+            } else {
+                linear_f32(q, x_norm, lw.attn_q, q_or_qkv, M, q_proj_dim, H);
+                linear_f32(q, x_norm, lw.attn_k, k_buf, M, kv_dim, H);
+                linear_f32(q, x_norm, lw.attn_v, v_buf, M, kv_dim, H);
+            }
 
             // In-place Q-RMSNorm + Partial/Full NeoX/3D-IMRoPE (interleaved [Q, gate] for Qwen3.5/4, pure Q for Qwen3-MoE)
             kernels::partial_rope_f32(
@@ -1265,29 +1303,45 @@ void Qwen35Model::forward_chunk(
             // Output projection (+ residual add into x for Qwen3.5; pure output for Qwen4 mHC combine)
             linear_f32(q, attn_out, lw.attn_output, x, M, H, cfg_.n_q_heads * cfg_.attn_head_dim, is_q4 ? nullptr : x);
         } else {
-            // Gated DeltaNet / SSM block (supports both separate Qwen3.5 and fused Qwen4 tensors!)
+            // Gated DeltaNet / SSM block (zero-copy direct pointer split when M == 1!)
+            float* qkv_in = q_or_qkv;
+            float* z_in = kv_or_z;
             if (lw.attn_qkv_gate.data != nullptr) {
-                linear_f32(q, x_norm, lw.attn_qkv_gate, qkv_gate_buf_.as<float>(), M, ssm_qkv_dim + cfg_.ssm_inner_size, H);
-                kernels::split_rows_2_f32(q, qkv_gate_buf_.as<float>(), q_or_qkv, kv_or_z, M, ssm_qkv_dim, cfg_.ssm_inner_size);
+                float* qg = qkv_gate_buf_.as<float>();
+                linear_f32(q, x_norm, lw.attn_qkv_gate, qg, M, ssm_qkv_dim + cfg_.ssm_inner_size, H);
+                if (M == 1) {
+                    qkv_in = qg;
+                    z_in = qg + ssm_qkv_dim;
+                } else {
+                    kernels::split_rows_2_f32(q, qg, q_or_qkv, kv_or_z, M, ssm_qkv_dim, cfg_.ssm_inner_size);
+                }
             } else {
                 linear_f32(q, x_norm, lw.attn_qkv, q_or_qkv, M, ssm_qkv_dim, H);
                 linear_f32(q, x_norm, lw.attn_gate, kv_or_z, M, cfg_.ssm_inner_size, H);
             }
+            float* alpha_in = alpha;
+            float* beta_in = beta;
             if (lw.ssm_beta_alpha.data != nullptr) {
-                linear_f32(q, x_norm, lw.ssm_beta_alpha, beta_alpha_buf_.as<float>(), M, 2 * cfg_.ssm_time_step_rank, H);
-                kernels::split_rows_2_f32(q, beta_alpha_buf_.as<float>(), beta, alpha, M, cfg_.ssm_time_step_rank, cfg_.ssm_time_step_rank);
+                float* ba = beta_alpha_buf_.as<float>();
+                linear_f32(q, x_norm, lw.ssm_beta_alpha, ba, M, 2 * cfg_.ssm_time_step_rank, H);
+                if (M == 1) {
+                    beta_in = ba;
+                    alpha_in = ba + cfg_.ssm_time_step_rank;
+                } else {
+                    kernels::split_rows_2_f32(q, ba, beta, alpha, M, cfg_.ssm_time_step_rank, cfg_.ssm_time_step_rank);
+                }
             } else {
                 linear_f32(q, x_norm, lw.ssm_alpha, alpha, M, cfg_.ssm_time_step_rank, H);
                 linear_f32(q, x_norm, lw.ssm_beta, beta, M, cfg_.ssm_time_step_rank, H);
             }
 
             kernels::causal_conv1d_silu_f32(
-                q, q_or_qkv, lw.ssm_conv1d.ptr<float>(), state.conv_state(l),
+                q, qkv_in, lw.ssm_conv1d.ptr<float>(), state.conv_state(l),
                 qkv_conv, M, ssm_qkv_dim,
                 checkpoints ? checkpoints->conv_history(l) : nullptr);
 
             kernels::gated_deltanet_step_f32(
-                q, qkv_conv, kv_or_z, alpha, beta,
+                q, qkv_conv, z_in, alpha_in, beta_in,
                 lw.ssm_dt_bias.ptr<float>(), lw.ssm_a.ptr<float>(), lw.ssm_norm.ptr<float>(),
                 state.ssm_state(l), attn_out,
                 M, cfg_.ssm_group_count, cfg_.ssm_time_step_rank, cfg_.ssm_state_size,
@@ -1504,7 +1558,9 @@ void Qwen35Model::forward_chunk(
         }
     }
 
-    q.wait_and_throw();
+    if (do_profile || !compute_logits) {
+        q.wait_and_throw();
+    }
     if (do_profile) {
         const double lm_ms = prof_dt(t_lm0, std::chrono::steady_clock::now());
         std::ostringstream ps;
@@ -1591,14 +1647,26 @@ void Qwen35Model::forward_chunk_gemma4(
         float* k_buf = kv_base;
         float* v_buf = kv_base + M * max_kv_dim;
 
-        // Attention block (pre-norm -> Q/K/(V) -> Q/K norms + RoPE + weightless V-norm -> GQA scale=1.0 -> Wo -> post-norm + residual)
-        kernels::rmsnorm_f32(q, x, lw.attn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
-        linear_f32(q, x_norm, lw.attn_q, q_buf, M, q_dim, H);
-        linear_f32(q, x_norm, lw.attn_k, k_buf, M, cur_kv_dim, H);
+        // Attention block (fused RMSNorm+QKV on M=1 -> Q/K norms + RoPE + weightless V-norm -> GQA -> Wo -> fused post-norm + residual)
         const float* v_src = k_buf;
-        if (lw.has_attn_v) {
-            linear_f32(q, x_norm, lw.attn_v, v_buf, M, cur_kv_dim, H);
-            v_src = v_buf;
+        const bool fuse_qkv_m1 =
+            (M == 1) && is_q4_dtype(lw.attn_q.dtype) && lw.attn_k.dtype == lw.attn_q.dtype &&
+            (!lw.has_attn_v || lw.attn_v.dtype == lw.attn_q.dtype);
+        if (fuse_qkv_m1) {
+            kernels::rmsnorm_qkv_q4_arc_f32(
+                q, x, lw.attn_norm.ptr<float>(), lw.attn_q, lw.attn_k,
+                lw.has_attn_v ? &lw.attn_v : nullptr,
+                q_buf, k_buf, lw.has_attn_v ? v_buf : nullptr,
+                q_dim, cur_kv_dim, lw.has_attn_v ? cur_kv_dim : 0, H, cfg_.rms_eps, 0.0f);
+            if (lw.has_attn_v) v_src = v_buf;
+        } else {
+            kernels::rmsnorm_f32(q, x, lw.attn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
+            linear_f32(q, x_norm, lw.attn_q, q_buf, M, q_dim, H);
+            linear_f32(q, x_norm, lw.attn_k, k_buf, M, cur_kv_dim, H);
+            if (lw.has_attn_v) {
+                linear_f32(q, x_norm, lw.attn_v, v_buf, M, cur_kv_dim, H);
+                v_src = v_buf;
+            }
         }
 
         kernels::partial_rope_f32(
@@ -1620,19 +1688,24 @@ void Qwen35Model::forward_chunk_gemma4(
             swa_w, kv_ring);
 
         linear_f32(q, attn_out, lw.attn_output, x_norm, M, H, q_dim, nullptr);
-        kernels::rmsnorm_f32(q, x_norm, lw.post_attn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
-        kernels::add_residual_f32(q, x, x_norm, gemma_res, M * H);
+        kernels::rmsnorm_add_residual_f32(q, x_norm, lw.post_attn_norm.ptr<float>(), x, gemma_res, M, H, cfg_.rms_eps);
 
         if (do_profile) prof_attn_ms += prof_dt(t_attn0, prof_mark());
 
         // Dual Parallel FFN: Shared Dense GeGLU MLP + 128x8 MoE GeGLU (both operate on gemma_res!)
         if (cfg_.is_moe()) {
             const auto t_mlp0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
-            // Path A: Shared Dense MLP -> shexp_out
-            kernels::rmsnorm_f32(q, gemma_res, lw.ffn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
-            linear_f32(q, x_norm, lw.ffn_gate, ffn_gate, M, I, H);
-            linear_f32(q, x_norm, lw.ffn_up, ffn_up, M, I, H);
-            kernels::geglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * I);
+            // Path A: Shared Dense MLP -> shexp_out (fused RMSNorm+Gate+Up+GeGLU on M=1!)
+            if (M == 1 && is_q4_dtype(lw.ffn_gate.dtype) && lw.ffn_gate.dtype == lw.ffn_up.dtype) {
+                kernels::rmsnorm_gate_up_swiglu_q4_arc_f32(
+                    q, gemma_res, lw.ffn_norm.ptr<float>(), lw.ffn_gate, lw.ffn_up,
+                    ffn_gate, I, H, cfg_.rms_eps, 0.0f, /*use_geglu=*/true);
+            } else {
+                kernels::rmsnorm_f32(q, gemma_res, lw.ffn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
+                linear_f32(q, x_norm, lw.ffn_gate, ffn_gate, M, I, H);
+                linear_f32(q, x_norm, lw.ffn_up, ffn_up, M, I, H);
+                kernels::geglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * I);
+            }
             linear_f32(q, ffn_gate, lw.ffn_down, x_norm, M, H, I, nullptr);
             kernels::rmsnorm_f32(q, x_norm, lw.post_ffw_norm_1.ptr<float>(), shexp_out, M, H, cfg_.rms_eps);
             if (do_profile) prof_mlp_ms += prof_dt(t_mlp0, prof_mark());
@@ -1748,24 +1821,28 @@ void Qwen35Model::forward_chunk_gemma4(
                 q.memcpy(x, moe_cpu_out_.data(), M * H * sizeof(float));
             }
 
-            kernels::rmsnorm_f32(q, x, lw.post_ffw_norm_2.ptr<float>(), x, M, H, cfg_.rms_eps);
-            kernels::add_residual_f32(q, shexp_out, x, x_norm, M * H);
+            kernels::rmsnorm_add_residual_f32(
+                q, x, lw.post_ffw_norm_2.ptr<float>(), shexp_out, x_norm, M, H, cfg_.rms_eps);
             if (do_profile) prof_moe_ms += prof_dt(t_moe0, prof_mark());
         } else {
-            kernels::rmsnorm_f32(q, gemma_res, lw.ffn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
-            linear_f32(q, x_norm, lw.ffn_gate, ffn_gate, M, I, H);
-            linear_f32(q, x_norm, lw.ffn_up, ffn_up, M, I, H);
-            kernels::geglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * I);
+            if (M == 1 && is_q4_dtype(lw.ffn_gate.dtype) && lw.ffn_gate.dtype == lw.ffn_up.dtype) {
+                kernels::rmsnorm_gate_up_swiglu_q4_arc_f32(
+                    q, gemma_res, lw.ffn_norm.ptr<float>(), lw.ffn_gate, lw.ffn_up,
+                    ffn_gate, I, H, cfg_.rms_eps, 0.0f, /*use_geglu=*/true);
+            } else {
+                kernels::rmsnorm_f32(q, gemma_res, lw.ffn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
+                linear_f32(q, x_norm, lw.ffn_gate, ffn_gate, M, I, H);
+                linear_f32(q, x_norm, lw.ffn_up, ffn_up, M, I, H);
+                kernels::geglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * I);
+            }
             linear_f32(q, ffn_gate, lw.ffn_down, x_norm, M, H, I, nullptr);
         }
 
-        // Post-FFW norm + residual add + layer_output_scale -> x
-        kernels::rmsnorm_f32(q, x_norm, lw.post_ffw_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
-        if (lw.layer_output_scale.data != nullptr) {
-            kernels::add_and_scale_dev_f32(q, gemma_res, x_norm, lw.layer_output_scale.ptr<float>(), x, M * H);
-        } else {
-            kernels::add_residual_f32(q, gemma_res, x_norm, x, M * H);
-        }
+        // Fused Post-FFW norm + residual add + optional layer_output_scale -> x
+        kernels::rmsnorm_add_and_scale_dev_f32(
+            q, x_norm, lw.post_ffw_norm.ptr<float>(), gemma_res,
+            (lw.layer_output_scale.data != nullptr) ? lw.layer_output_scale.ptr<float>() : nullptr,
+            x, M, H, cfg_.rms_eps);
     }
 
     state.advance(M);
@@ -1794,7 +1871,9 @@ void Qwen35Model::forward_chunk_gemma4(
         }
     }
 
-    q.wait_and_throw();
+    if (do_profile || !compute_logits) {
+        q.wait_and_throw();
+    }
     if (do_profile) {
         const double lm_ms = prof_dt(t_lm0, std::chrono::steady_clock::now());
         std::ostringstream ps;
@@ -1808,7 +1887,8 @@ const float* Qwen35Model::forward(
     const std::int32_t* token_ids,
     std::size_t n_tokens,
     HybridSequenceState& state,
-    const std::function<bool()>& on_chunk_done) {
+    const std::function<bool()>& on_chunk_done,
+    bool compute_logits) {
     if (n_tokens == 0) {
         throw std::invalid_argument("Qwen35Model::forward requires n_tokens > 0.");
     }
@@ -1817,14 +1897,105 @@ const float* Qwen35Model::forward(
     while (offset < n_tokens) {
         const std::size_t chunk = std::min(max_prefill_chunk_, n_tokens - offset);
         const bool is_last = (offset + chunk == n_tokens);
-        forward_chunk(token_ids + offset, chunk, state, is_last, false, nullptr);
+        forward_chunk(token_ids + offset, chunk, state, compute_logits && is_last, false, nullptr);
         offset += chunk;
+        if (!is_last) {
+            // Sync before reusing tok_ids_buf_/pos_buf_/embd_host_buf_ for next prefill chunk
+            ctx_.sync();
+        }
         if (on_chunk_done && !on_chunk_done()) {
+            ctx_.sync();
             return nullptr;
         }
     }
 
     return logits_buf_.as<float>();
+}
+
+std::int32_t Qwen35Model::sample_logits(
+    Sampler& sampler,
+    const std::vector<std::int32_t>* recent_tokens,
+    std::size_t row) {
+    sycl::queue& q = ctx_.queue();
+    const std::size_t V = cfg_.vocab_size;
+    float* row_logits = logits_buf_.as<float>() + row * V;
+    const SamplingParams& sp = sampler.params();
+
+    const bool has_penalties =
+        (sp.repetition_penalty != 1.0f || sp.presence_penalty != 0.0f) &&
+        (recent_tokens != nullptr && !recent_tokens->empty());
+
+    if (has_penalties) {
+        if (sample_seen_host_.size() < V) sample_seen_host_.assign(V, 0);
+        const std::size_t max_u = recent_tokens->size();
+        if (sample_pen_cap_ < max_u) {
+            sample_pen_cap_ = std::max<std::size_t>(max_u, 1024);
+            sample_pen_ids_ = UsmBuffer::allocate(
+                ctx_, sample_pen_cap_ * sizeof(std::int32_t), AllocKind::Shared, nullptr, "s_pen_ids");
+        }
+        auto* pen_dst = sample_pen_ids_.as<std::int32_t>();
+        std::size_t n_unique = 0;
+        for (std::int32_t tid : *recent_tokens) {
+            if (tid >= 0 && static_cast<std::size_t>(tid) < V) {
+                const std::size_t u = static_cast<std::size_t>(tid);
+                if (!sample_seen_host_[u]) {
+                    sample_seen_host_[u] = 1;
+                    pen_dst[n_unique++] = tid;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < n_unique; ++i) {
+            sample_seen_host_[static_cast<std::size_t>(pen_dst[i])] = 0;
+        }
+        if (n_unique > 0) {
+            kernels::apply_logit_penalties_f32(
+                q, row_logits, pen_dst, n_unique, V, sp.repetition_penalty, sp.presence_penalty);
+        }
+    }
+
+    if (sp.temperature <= 0.0f) {
+        kernels::logits_argmax_and_filter_f32(
+            q, row_logits, V, /*max_cutoff_delta=*/0.0f, 0, 0,
+            sample_blk_max_.as<float>(), sample_blk_id_.as<std::int32_t>(),
+            nullptr, nullptr, nullptr, nullptr,
+            sample_out_max_.as<float>(), sample_out_argmax_.as<std::int32_t>(),
+            nullptr, nullptr);
+        q.wait_and_throw();
+        return sample_out_argmax_.as<std::int32_t>()[0];
+    }
+
+    // Adaptive 128-bin SLM+Device histogram filter: picks tightest threshold covering >= target_min
+    // (e.g. top_k or 128) while staying <= kGpuSampleMaxCands (ZERO Shared atomics, ZERO overflow!).
+    const float max_cutoff = std::max(14.0f * sp.temperature, 12.0f);
+    const std::size_t min_needed = (sp.top_k > 0)
+        ? std::min<std::size_t>(static_cast<std::size_t>(sp.top_k), V)
+        : std::min<std::size_t>(128, V);
+    kernels::logits_argmax_and_filter_f32(
+        q, row_logits, V, max_cutoff, min_needed, kGpuSampleMaxCands,
+        sample_blk_max_.as<float>(), sample_blk_id_.as<std::int32_t>(),
+        sample_hist_.as<std::uint32_t>(),
+        sample_dev_cand_vals_.as<float>(), sample_dev_cand_ids_.as<std::int32_t>(),
+        sample_dev_cand_cnt_.as<std::uint32_t>(),
+        sample_out_max_.as<float>(), sample_out_argmax_.as<std::int32_t>(),
+        sample_chosen_cut_.as<float>(), sample_cand_count_.as<std::uint32_t>());
+    q.wait_and_throw();
+
+    const std::size_t n_cands = sample_cand_count_.as<std::uint32_t>()[0];
+    if (n_cands >= min_needed && n_cands <= kGpuSampleMaxCands) {
+        return sampler.sample_candidates(
+            sample_dev_cand_vals_.as<float>(), sample_dev_cand_ids_.as<std::int32_t>(), n_cands);
+    }
+
+    // Rare fallback (e.g. ultra-flat distribution at extreme temperature): full copy + zero-alloc CPU sampler
+    logits_host_fallback_.resize(V);
+    q.memcpy(logits_host_fallback_.data(), row_logits, V * sizeof(float)).wait_and_throw();
+    return sampler.sample(logits_host_fallback_.data(), V, nullptr);
+}
+
+void Qwen35Model::copy_logits_to_host(std::vector<float>& dst_host, std::size_t n_rows) {
+    const std::size_t total = n_rows * cfg_.vocab_size;
+    dst_host.resize(total);
+    ctx_.queue().memcpy(dst_host.data(), logits_buf_.as<float>(), total * sizeof(float)).wait_and_throw();
 }
 
 const float* Qwen35Model::forward_multimodal(
@@ -1849,7 +2020,11 @@ const float* Qwen35Model::forward_multimodal(
             is_custom_mask ? (is_custom_mask + offset) : nullptr,
             mrope_pos_override ? (mrope_pos_override + offset * 3) : nullptr);
         offset += chunk;
+        if (!is_last) {
+            ctx_.sync();
+        }
         if (on_chunk_done && !on_chunk_done()) {
+            ctx_.sync();
             return nullptr;
         }
     }

@@ -120,4 +120,67 @@ sycl::event softcap_tanh_f32(
     std::size_t n,
     float cap);
 
+// Fused RMSNorm + Residual Add (Gemma 4 post-attn / post-MoE):
+//   out[r, i] = residual[r, i] + rmsnorm(x[r], weight, eps, weight_offset)[i]
+// Safe when out == x or out == residual.
+sycl::event rmsnorm_add_residual_f32(
+    sycl::queue& q,
+    const float* x,
+    const float* weight,
+    const float* residual,
+    float* out,
+    std::size_t rows,
+    std::size_t dim,
+    float eps,
+    float weight_offset = 0.0f);
+
+// Fused RMSNorm + Residual Add + optional Device-Scalar Multiply (Gemma 4 layer epilogue):
+//   out[r, i] = (residual[r, i] + rmsnorm(x[r], weight, eps)[i]) * (dev_scalar ? dev_scalar[0] : 1.0f)
+sycl::event rmsnorm_add_and_scale_dev_f32(
+    sycl::queue& q,
+    const float* x,
+    const float* weight,
+    const float* residual,
+    const float* dev_scalar,  // nullable
+    float* out,
+    std::size_t rows,
+    std::size_t dim,
+    float eps,
+    float weight_offset = 0.0f);
+
+// In-place GPU repetition/presence penalty over unique token IDs in `unique_ids[0..n_unique-1]`.
+sycl::event apply_logit_penalties_f32(
+    sycl::queue& q,
+    float* logits,
+    const std::int32_t* unique_ids,
+    std::size_t n_unique,
+    std::size_t vocab_size,
+    float repetition_penalty,
+    float presence_penalty);
+
+// High-speed GPU Logit Argmax & Adaptive Threshold Candidate Filter (eliminates 1 MB D2H + CPU scan!).
+// - Uses Device-memory scratch + SLM-aggregated atomics (ZERO USM Shared atomics!).
+// - Stage 1+2: Exact global argmax (`out_max_val[0]`, `out_argmax_id[0]`).
+// - If `target_min_cands > 0` (i.e. temp > 0):
+//   Stage 3: 128-bin SLM+Device histogram of (max_val - logit) chooses exact tight cutoff
+//            containing >= target_min_cands and <= max_cands (zero overflow, zero contention!).
+//   Stage 4: Per-WG SLM gather + 1 Device atomic per WG writes exact candidates into Device buffers.
+sycl::event logits_argmax_and_filter_f32(
+    sycl::queue& q,
+    const float* logits,
+    std::size_t vocab_size,
+    float max_cutoff_delta,          // <= 0 -> argmax only (greedy)
+    std::size_t target_min_cands,    // e.g. max(top_k, 64)
+    std::size_t max_cands,           // e.g. 4096
+    float* block_max_scratch,        // Device [64]
+    std::int32_t* block_id_scratch,  // Device [64]
+    std::uint32_t* hist_scratch,     // Device [128]
+    float* dev_cand_vals,            // Device [max_cands]
+    std::int32_t* dev_cand_ids,      // Device [max_cands]
+    std::uint32_t* dev_cand_count,   // Device [1]
+    float* out_max_val,              // Shared [1]
+    std::int32_t* out_argmax_id,     // Shared [1]
+    float* out_chosen_cutoff,        // Device [1] (or Shared [1])
+    std::uint32_t* out_cand_count);  // Shared [1]
+
 }  // namespace iearc::kernels

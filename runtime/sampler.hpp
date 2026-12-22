@@ -21,14 +21,28 @@ class Sampler {
 public:
     explicit Sampler(const SamplingParams& params = {});
 
+    const SamplingParams& params() const noexcept { return params_; }
+
     std::int32_t sample(
         const float* logits,
         std::size_t vocab_size,
         const std::vector<std::int32_t>* recent_tokens = nullptr);
 
+    // Fast path for GPU-filtered candidates (penalties already applied on GPU).
+    std::int32_t sample_candidates(
+        const float* vals,
+        const std::int32_t* ids,
+        std::size_t n_cands);
+
 private:
+    std::int32_t finalize_cands();
+
     SamplingParams params_;
     std::mt19937 rng_;
+    // Reusable scratch buffers (zero heap allocation during decode!)
+    std::vector<float> work_;
+    std::vector<std::uint8_t> seen_;
+    std::vector<std::pair<float, std::int32_t>> cands_;
 };
 
 }  // namespace iearc

@@ -2,9 +2,11 @@
 #include "core/memory.hpp"
 #include "core/tensor.hpp"
 #include "kernels/attention_sycl.hpp"
+#include "kernels/gemv_q4_sycl.hpp"
 #include "kernels/moe_q4_sycl.hpp"
 #include "kernels/ops_sycl.hpp"
 #include "model/tokenizer.hpp"
+#include "runtime/sampler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -428,6 +430,161 @@ int test_gemma4_tokenizer_roundtrip() {
     return 0;
 }
 
+int test_fused_qkv_geglu_and_gpu_sampler(iearc::DeviceContext& ctx) {
+    sycl::queue& q = ctx.queue();
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    // 1) Test fused rmsnorm_qkv_q4_arc_f32 + rmsnorm_gate_up_swiglu_q4_arc_f32(use_geglu=true) + rmsnorm_add_and_scale_dev_f32
+    constexpr std::size_t K = 256, N_q = 128, N_k = 64, N_v = 64;
+    auto pack_q4 = [&](std::size_t rows, std::size_t cols, std::uint32_t seed_off,
+                       std::vector<float>& deq_out, iearc::TensorView& tv) {
+        const std::size_t n = rows * cols;
+        const std::size_t qs_b = n / 2;
+        const std::size_t sc_c = n / 32;
+        auto buf = iearc::UsmBuffer::allocate(ctx, qs_b + sc_c * sizeof(sycl::half), iearc::AllocKind::Shared);
+        auto* qs = buf.as<std::uint8_t>();
+        auto* sc = reinterpret_cast<sycl::half*>(qs + qs_b);
+        deq_out.resize(n);
+        for (std::size_t sb = 0; sb < sc_c; ++sb) {
+            const float s = 0.04f + 0.01f * static_cast<float>((sb + seed_off) % 9);
+            sc[sb] = sycl::half(s);
+            const float sf = static_cast<float>(sc[sb]);
+            for (std::size_t l = 0; l < 16; ++l) {
+                const int lo = static_cast<int>((sb * 19 + l * 7 + seed_off) % 15) - 7;
+                const int hi = static_cast<int>((sb * 11 + l * 5 + seed_off) % 15) - 7;
+                qs[sb * 16 + l] = static_cast<std::uint8_t>((lo + 8) | ((hi + 8) << 4));
+                deq_out[sb * 32 + l] = static_cast<float>(lo) * sf;
+                deq_out[sb * 32 + 16 + l] = static_cast<float>(hi) * sf;
+            }
+        }
+        tv.data = buf.data();
+        tv.dtype = iearc::DType::Q4_ARC_G32;
+        tv.ndim = 2;
+        tv.byte_size = qs_b + sc_c * sizeof(sycl::half);
+        tv.shape = {rows, cols, 1, 1};
+        return buf;
+    };
+
+    auto dx = iearc::UsmBuffer::allocate(ctx, K * sizeof(float), iearc::AllocKind::Shared);
+    auto dnw = iearc::UsmBuffer::allocate(ctx, K * sizeof(float), iearc::AllocKind::Shared);
+    auto dres = iearc::UsmBuffer::allocate(ctx, K * sizeof(float), iearc::AllocKind::Shared);
+    auto dsc = iearc::UsmBuffer::allocate(ctx, sizeof(float), iearc::AllocKind::Shared);
+    auto dout_ras = iearc::UsmBuffer::allocate(ctx, K * sizeof(float), iearc::AllocKind::Shared);
+    for (std::size_t i = 0; i < K; ++i) {
+        dx.as<float>()[i] = dist(rng);
+        dnw.as<float>()[i] = 0.8f + 0.3f * dist(rng);
+        dres.as<float>()[i] = dist(rng);
+    }
+    *dsc.as<float>() = 0.73f;
+
+    std::vector<float> x_norm_ref(K);
+    double sq = 0.0;
+    for (std::size_t i = 0; i < K; ++i) sq += double(dx.as<float>()[i]) * double(dx.as<float>()[i]);
+    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sq / K) + 1e-6f);
+    for (std::size_t i = 0; i < K; ++i) x_norm_ref[i] = dx.as<float>()[i] * inv_rms * dnw.as<float>()[i];
+
+    iearc::kernels::rmsnorm_add_and_scale_dev_f32(
+        q, dx.as<float>(), dnw.as<float>(), dres.as<float>(), dsc.as<float>(),
+        dout_ras.as<float>(), 1, K, 1e-6f).wait_and_throw();
+    float err_ras = 0.0f;
+    for (std::size_t i = 0; i < K; ++i) {
+        const float ref = (dres.as<float>()[i] + x_norm_ref[i]) * 0.73f;
+        err_ras = std::max(err_ras, std::abs(dout_ras.as<float>()[i] - ref));
+    }
+    REQUIRE(err_ras < 1e-5f, "rmsnorm_add_and_scale_dev_f32 max_err=" + std::to_string(err_ras));
+
+    std::vector<float> wq_ref, wk_ref, wv_ref;
+    iearc::TensorView tv_q, tv_k, tv_v;
+    auto bq = pack_q4(N_q, K, 1, wq_ref, tv_q);
+    auto bk = pack_q4(N_k, K, 2, wk_ref, tv_k);
+    auto bv = pack_q4(N_v, K, 3, wv_ref, tv_v);
+    auto yq = iearc::UsmBuffer::allocate(ctx, N_q * sizeof(float), iearc::AllocKind::Shared);
+    auto yk = iearc::UsmBuffer::allocate(ctx, N_k * sizeof(float), iearc::AllocKind::Shared);
+    auto yv = iearc::UsmBuffer::allocate(ctx, N_v * sizeof(float), iearc::AllocKind::Shared);
+    iearc::kernels::rmsnorm_qkv_q4_arc_f32(
+        q, dx.as<float>(), dnw.as<float>(), tv_q, tv_k, &tv_v,
+        yq.as<float>(), yk.as<float>(), yv.as<float>(), N_q, N_k, N_v, K, 1e-6f).wait_and_throw();
+
+    auto check_mv = [&](const float* got, const std::vector<float>& W, std::size_t N) {
+        float me = 0.0f;
+        for (std::size_t r = 0; r < N; ++r) {
+            float dot = 0.0f;
+            for (std::size_t c = 0; c < K; ++c) dot += W[r * K + c] * x_norm_ref[c];
+            me = std::max(me, std::abs(got[r] - dot));
+        }
+        return me;
+    };
+    const float err_qkv = std::max({check_mv(yq.as<float>(), wq_ref, N_q),
+                                    check_mv(yk.as<float>(), wk_ref, N_k),
+                                    check_mv(yv.as<float>(), wv_ref, N_v)});
+    REQUIRE(err_qkv < 1e-4f, "rmsnorm_qkv_q4_arc_f32 max_err=" + std::to_string(err_qkv));
+
+    // Fused RMSNorm + Gate/Up + GeGLU
+    auto y_geglu = iearc::UsmBuffer::allocate(ctx, N_k * sizeof(float), iearc::AllocKind::Shared);
+    iearc::kernels::rmsnorm_gate_up_swiglu_q4_arc_f32(
+        q, dx.as<float>(), dnw.as<float>(), tv_k, tv_v, y_geglu.as<float>(),
+        N_k, K, 1e-6f, 0.0f, /*use_geglu=*/true).wait_and_throw();
+    float err_geglu = 0.0f;
+    for (std::size_t r = 0; r < N_k; ++r) {
+        float dg = 0.0f, du = 0.0f;
+        for (std::size_t c = 0; c < K; ++c) {
+            dg += wk_ref[r * K + c] * x_norm_ref[c];
+            du += wv_ref[r * K + c] * x_norm_ref[c];
+        }
+        err_geglu = std::max(err_geglu, std::abs(y_geglu.as<float>()[r] - gelu_tanh_ref(dg) * du));
+    }
+    REQUIRE(err_geglu < 1e-4f, "rmsnorm_gate_up_geglu max_err=" + std::to_string(err_geglu));
+
+    // 2) Test GPU Logit Argmax & Threshold Filter + Penalties + Sampler::sample_candidates
+    constexpr std::size_t V = 65539;  // non-multiple of 4 to test tail path!
+    auto d_logits = iearc::UsmBuffer::allocate(ctx, V * sizeof(float), iearc::AllocKind::Shared);
+    for (std::size_t i = 0; i < V; ++i) d_logits.as<float>()[i] = -20.0f + dist(rng);
+    d_logits.as<float>()[12345] = 8.5f;
+    d_logits.as<float>()[54321] = 11.25f;  // global argmax
+    d_logits.as<float>()[65538] = 9.75f;   // tail token!
+
+    auto blk_m = iearc::UsmBuffer::allocate(ctx, 64 * sizeof(float), iearc::AllocKind::Device);
+    auto blk_i = iearc::UsmBuffer::allocate(ctx, 64 * sizeof(std::int32_t), iearc::AllocKind::Device);
+    auto hist = iearc::UsmBuffer::allocate(ctx, 128 * sizeof(std::uint32_t), iearc::AllocKind::Device);
+    auto dc_vals = iearc::UsmBuffer::allocate(ctx, 4096 * sizeof(float), iearc::AllocKind::Device);
+    auto dc_ids = iearc::UsmBuffer::allocate(ctx, 4096 * sizeof(std::int32_t), iearc::AllocKind::Device);
+    auto dc_cnt = iearc::UsmBuffer::allocate(ctx, sizeof(std::uint32_t), iearc::AllocKind::Device);
+    auto d_cut = iearc::UsmBuffer::allocate(ctx, sizeof(float), iearc::AllocKind::Device);
+    auto out_m = iearc::UsmBuffer::allocate(ctx, sizeof(float), iearc::AllocKind::Shared);
+    auto out_i = iearc::UsmBuffer::allocate(ctx, sizeof(std::int32_t), iearc::AllocKind::Shared);
+    auto c_cnt = iearc::UsmBuffer::allocate(ctx, sizeof(std::uint32_t), iearc::AllocKind::Shared);
+
+    iearc::kernels::logits_argmax_and_filter_f32(
+        q, d_logits.as<float>(), V, /*max_cutoff_delta=*/5.0f, /*target_min_cands=*/3, 4096,
+        blk_m.as<float>(), blk_i.as<std::int32_t>(), hist.as<std::uint32_t>(),
+        dc_vals.as<float>(), dc_ids.as<std::int32_t>(), dc_cnt.as<std::uint32_t>(),
+        out_m.as<float>(), out_i.as<std::int32_t>(), d_cut.as<float>(), c_cnt.as<std::uint32_t>()).wait_and_throw();
+
+    REQUIRE(out_i.as<std::int32_t>()[0] == 54321, "GPU argmax mismatch");
+    REQUIRE(std::abs(out_m.as<float>()[0] - 11.25f) < 1e-5f, "GPU max_val mismatch");
+    REQUIRE(c_cnt.as<std::uint32_t>()[0] == 3u, "Expected exactly 3 candidates above threshold");
+
+    std::vector<float> h_vals(3);
+    std::vector<std::int32_t> h_ids(3);
+    q.memcpy(h_vals.data(), dc_vals.as<float>(), 3 * sizeof(float));
+    q.memcpy(h_ids.data(), dc_ids.as<std::int32_t>(), 3 * sizeof(std::int32_t));
+    q.wait_and_throw();
+
+    iearc::SamplingParams sp{};
+    sp.temperature = 0.7f;
+    sp.top_k = 40;
+    sp.top_p = 0.9f;
+    sp.seed = 42;
+    iearc::Sampler s_gpu(sp), s_cpu(sp);
+    const std::int32_t tok_gpu = s_gpu.sample_candidates(h_vals.data(), h_ids.data(), 3);
+    const std::int32_t tok_cpu = s_cpu.sample(d_logits.as<float>(), V);
+    REQUIRE(tok_gpu == tok_cpu, "GPU candidate sampler mismatch vs CPU full-vocab sampler");
+
+    std::cout << "[PASS] test_fused_qkv_geglu_and_gpu_sampler\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -436,6 +593,7 @@ int main() {
         if (test_gemma4_elementwise_ops(ctx) != 0) return 1;
         if (test_gemma4_rope_512_and_swa_attn(ctx) != 0) return 1;
         if (test_gemma4_moe_geglu_and_scale(ctx) != 0) return 1;
+        if (test_fused_qkv_geglu_and_gpu_sampler(ctx) != 0) return 1;
         if (test_gemma4_tokenizer_roundtrip() != 0) return 1;
         std::cout << "ALL GEMMA 4 KERNEL & TOKENIZER TESTS PASSED.\n";
         return 0;

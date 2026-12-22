@@ -157,6 +157,257 @@ sycl::event hc_pre_gate_mean_f32(
     });
 }
 
+namespace {
+
+inline float dot_q8_u32_f4_hc(std::uint32_t packed, sycl::float4 xv) {
+    const float w0 = static_cast<float>(static_cast<std::int8_t>( packed        & 0xFFu));
+    const float w1 = static_cast<float>(static_cast<std::int8_t>((packed >>  8) & 0xFFu));
+    const float w2 = static_cast<float>(static_cast<std::int8_t>((packed >> 16) & 0xFFu));
+    const float w3 = static_cast<float>(static_cast<std::int8_t>((packed >> 24) & 0xFFu));
+    return sycl::fma(w0, xv.x(), sycl::fma(w1, xv.y(), sycl::fma(w2, xv.z(), w3 * xv.w())));
+}
+
+inline float dot_q4_u32_f4_hc(std::uint32_t packed, sycl::float4 x_lo, sycl::float4 x_hi) {
+    const float xs = (x_lo.x() + x_lo.y() + x_lo.z() + x_lo.w()) +
+                     (x_hi.x() + x_hi.y() + x_hi.z() + x_hi.w());
+    const float s0 = sycl::fma(static_cast<float>( packed        & 0xFu), x_lo.x(),
+                               static_cast<float>((packed >>  4) & 0xFu) * x_hi.x());
+    const float s1 = sycl::fma(static_cast<float>((packed >>  8) & 0xFu), x_lo.y(),
+                               static_cast<float>((packed >> 12) & 0xFu) * x_hi.y());
+    const float s2 = sycl::fma(static_cast<float>((packed >> 16) & 0xFu), x_lo.z(),
+                               static_cast<float>((packed >> 20) & 0xFu) * x_hi.z());
+    const float s3 = sycl::fma(static_cast<float>((packed >> 24) & 0xFu), x_lo.w(),
+                               static_cast<float>((packed >> 28) & 0xFu) * x_hi.w());
+    return sycl::fma(-8.0f, xs, (s0 + s1) + (s2 + s3));
+}
+
+}  // namespace
+
+sycl::event hc_down_split_silu_m1_f32(
+    sycl::queue& q,
+    const float* xn,
+    const TensorView& W_down,
+    float* lo_out,
+    float* inject_out,
+    std::size_t low_rank,
+    std::size_t hc,
+    std::size_t hc_dim) {
+    const std::size_t N = (inject_out != nullptr) ? (low_rank + hc) : low_rank;
+    const std::size_t K = hc_dim;
+    if (N == 0 || K == 0) return sycl::event{};
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    constexpr std::size_t kWgSize = 256;  // 16 SIMD16 SGs cooperatively compute 1 output row -> N=260 WGs!
+
+    if (is_q8_dtype(W_down.dtype)) {
+        const std::int8_t* qs = W_down.q8_qs();
+        const sycl::half* scales = W_down.q8_scales();
+        const std::size_t n_groups = K >> 5;
+        const std::size_t chunks64 = K >> 6;
+        return q.submit([&](sycl::handler& h) {
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(N * kWgSize), sycl::range<1>(kWgSize)),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t row = item.get_group_linear_id();
+                    const std::size_t lid = item.get_local_linear_id();
+                    const auto sg = item.get_sub_group();
+                    const std::size_t sg_local = sg.get_group_linear_id();
+                    const std::size_t lane = sg.get_local_linear_id();
+                    const std::size_t g_local = lane >> 3;
+
+                    const auto* row_u32 = reinterpret_cast<const std::uint32_t*>(qs + row * K);
+                    const sycl::half* row_sc = scales + row * n_groups;
+
+                    float acc = 0.0f;
+                    for (std::size_t c = sg_local; c < chunks64; c += 16) {
+                        const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(xn + c * 64 + lane * 4);
+                        const std::uint32_t p = row_u32[c * 16 + lane];
+                        const float sc = static_cast<float>(row_sc[c * 2 + g_local]);
+                        acc = sycl::fma(dot_q8_u32_f4_hc(p, xv), sc, acc);
+                    }
+                    const float total = sycl::reduce_over_group(item.get_group(), acc, sycl::plus<float>());
+                    if (lid == 0) {
+                        const float v = total * inv_hc;
+                        if (row < low_rank) {
+                            lo_out[row] = v / (1.0f + sycl::exp(-v));
+                        } else if (inject_out != nullptr) {
+                            inject_out[row - low_rank] = v;
+                        }
+                    }
+                });
+        });
+    }
+
+    if (is_q4_dtype(W_down.dtype)) {
+        const std::uint8_t* qs = W_down.q4_qs();
+        const sycl::half* scales = W_down.q4_scales();
+        const std::uint32_t gs = dtype_group_size(W_down.dtype);
+        const std::size_t row_qs_bytes = K >> 1;
+        const std::size_t row_scales = K / gs;
+        const std::size_t chunks128 = K >> 7;
+        return q.submit([&](sycl::handler& h) {
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(N * kWgSize), sycl::range<1>(kWgSize)),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t row = item.get_group_linear_id();
+                    const std::size_t lid = item.get_local_linear_id();
+                    const auto sg = item.get_sub_group();
+                    const std::size_t sg_local = sg.get_group_linear_id();
+                    const std::size_t lane = sg.get_local_linear_id();
+                    const std::size_t sb_local = lane >> 2;
+                    const std::size_t j0 = (lane & 3u) << 2;
+
+                    const auto* row_u32 = reinterpret_cast<const std::uint32_t*>(qs + row * row_qs_bytes);
+                    const sycl::half* row_sc = scales + row * row_scales;
+
+                    float acc = 0.0f;
+                    for (std::size_t c = sg_local; c < chunks128; c += 16) {
+                        const std::size_t x_off = c * 128 + sb_local * 32 + j0;
+                        const sycl::float4 x_lo = *reinterpret_cast<const sycl::float4*>(xn + x_off);
+                        const sycl::float4 x_hi = *reinterpret_cast<const sycl::float4*>(xn + x_off + 16);
+                        const std::uint32_t p = row_u32[c * 16 + lane];
+                        const float sc = (gs == 32u)
+                            ? static_cast<float>(row_sc[c * 4 + sb_local])
+                            : static_cast<float>(row_sc[c]);
+                        acc = sycl::fma(dot_q4_u32_f4_hc(p, x_lo, x_hi), sc, acc);
+                    }
+                    const float total = sycl::reduce_over_group(item.get_group(), acc, sycl::plus<float>());
+                    if (lid == 0) {
+                        const float v = total * inv_hc;
+                        if (row < low_rank) {
+                            lo_out[row] = v / (1.0f + sycl::exp(-v));
+                        } else if (inject_out != nullptr) {
+                            inject_out[row - low_rank] = v;
+                        }
+                    }
+                });
+        });
+    }
+
+    throw std::invalid_argument("hc_down_split_silu_m1_f32 requires Q8_ARC or Q4_ARC weights.");
+}
+
+sycl::event hc_up_pre_gate_mean_m1_f32(
+    sycl::queue& q,
+    const float* lo,
+    const TensorView& W_up,
+    const float* xn,
+    float* mixed,
+    std::size_t hc,
+    std::size_t H,
+    std::size_t low_rank) {
+    if (hc == 0 || H == 0 || low_rank == 0) return sycl::event{};
+    constexpr std::size_t kSgSize = 16;
+    constexpr std::size_t kSgsPerWg = 16;
+    constexpr std::size_t kWgSize = kSgSize * kSgsPerWg;  // 256
+    const std::size_t n_wgs = (H + kSgsPerWg - 1) / kSgsPerWg;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+
+    if (is_q8_dtype(W_up.dtype)) {
+        const std::int8_t* qs = W_up.q8_qs();
+        const sycl::half* scales = W_up.q8_scales();
+        const std::size_t n_groups = low_rank >> 5;
+        const std::size_t chunks64 = low_rank >> 6;
+        return q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> lo_slm(sycl::range<1>(low_rank), h);
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(n_wgs * kWgSize), sycl::range<1>(kWgSize)),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t lid = item.get_local_linear_id();
+                    for (std::size_t i = lid; i < low_rank; i += kWgSize) {
+                        lo_slm[i] = lo[i];
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    const auto sg = item.get_sub_group();
+                    const std::size_t d = item.get_group_linear_id() * kSgsPerWg + sg.get_group_linear_id();
+                    if (d >= H) return;
+                    const std::size_t lane = sg.get_local_linear_id();
+                    const std::size_t g_local = lane >> 3;
+                    const float* lo_ptr = lo_slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+
+                    float stream_sum = 0.0f;
+                    for (std::size_t s = 0; s < hc; ++s) {
+                        const std::size_t row = s * H + d;
+                        const auto* row_u32 = reinterpret_cast<const std::uint32_t*>(qs + row * low_rank);
+                        const sycl::half* row_sc = scales + row * n_groups;
+                        float acc = 0.0f;
+                        for (std::size_t c = 0; c < chunks64; ++c) {
+                            const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(lo_ptr + c * 64 + lane * 4);
+                            const std::uint32_t p = row_u32[c * 16 + lane];
+                            const float sc = static_cast<float>(row_sc[c * 2 + g_local]);
+                            acc = sycl::fma(dot_q8_u32_f4_hc(p, xv), sc, acc);
+                        }
+                        const float gate_val = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                        if (lane == 0) {
+                            const float g = 1.0f / (1.0f + sycl::exp(-gate_val));
+                            stream_sum = sycl::fma(xn[row], g, stream_sum);
+                        }
+                    }
+                    if (lane == 0) {
+                        mixed[d] = stream_sum * inv_hc;
+                    }
+                });
+        });
+    }
+
+    if (is_q4_dtype(W_up.dtype)) {
+        const std::uint8_t* qs = W_up.q4_qs();
+        const sycl::half* scales = W_up.q4_scales();
+        const std::uint32_t gs = dtype_group_size(W_up.dtype);
+        const std::size_t row_qs_bytes = low_rank >> 1;
+        const std::size_t row_scales = low_rank / gs;
+        const std::size_t chunks128 = low_rank >> 7;
+        return q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> lo_slm(sycl::range<1>(low_rank), h);
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(n_wgs * kWgSize), sycl::range<1>(kWgSize)),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t lid = item.get_local_linear_id();
+                    for (std::size_t i = lid; i < low_rank; i += kWgSize) {
+                        lo_slm[i] = lo[i];
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    const auto sg = item.get_sub_group();
+                    const std::size_t d = item.get_group_linear_id() * kSgsPerWg + sg.get_group_linear_id();
+                    if (d >= H) return;
+                    const std::size_t lane = sg.get_local_linear_id();
+                    const std::size_t sb_local = lane >> 2;
+                    const std::size_t j0 = (lane & 3u) << 2;
+                    const float* lo_ptr = lo_slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+
+                    float stream_sum = 0.0f;
+                    for (std::size_t s = 0; s < hc; ++s) {
+                        const std::size_t row = s * H + d;
+                        const auto* row_u32 = reinterpret_cast<const std::uint32_t*>(qs + row * row_qs_bytes);
+                        const sycl::half* row_sc = scales + row * row_scales;
+                        float acc = 0.0f;
+                        for (std::size_t c = 0; c < chunks128; ++c) {
+                            const std::size_t x_off = c * 128 + sb_local * 32 + j0;
+                            const sycl::float4 x_lo = *reinterpret_cast<const sycl::float4*>(lo_ptr + x_off);
+                            const sycl::float4 x_hi = *reinterpret_cast<const sycl::float4*>(lo_ptr + x_off + 16);
+                            const std::uint32_t p = row_u32[c * 16 + lane];
+                            const float sc = (gs == 32u)
+                                ? static_cast<float>(row_sc[c * 4 + sb_local])
+                                : static_cast<float>(row_sc[c]);
+                            acc = sycl::fma(dot_q4_u32_f4_hc(p, x_lo, x_hi), sc, acc);
+                        }
+                        const float gate_val = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                        if (lane == 0) {
+                            const float g = 1.0f / (1.0f + sycl::exp(-gate_val));
+                            stream_sum = sycl::fma(xn[row], g, stream_sum);
+                        }
+                    }
+                    if (lane == 0) {
+                        mixed[d] = stream_sum * inv_hc;
+                    }
+                });
+        });
+    }
+
+    throw std::invalid_argument("hc_up_pre_gate_mean_m1_f32 requires Q8_ARC or Q4_ARC weights.");
+}
+
 sycl::event hc_post_combine_f32(
     sycl::queue& q,
     float* res_hc,

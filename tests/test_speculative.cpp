@@ -126,6 +126,64 @@ int main() {
         REQUIRE(max_s_err == 0.0f && max_c_err == 0.0f, "Rollback state not bit-exact!");
     }
 
+    // 4. Dual-Slot Full Conversation Prefix Cache test (VRAM conversation + Host system + pure-attn LCP)
+    {
+        iearc::DeviceContext ctx(false, true);
+        sycl::queue& q = ctx.queue();
+
+        // 4a. Hybrid SSM+GQA config: exact conversation hit + Host system fallback on new chat
+        iearc::HybridStateConfig hcfg{};
+        hcfg.n_layers = 4;
+        hcfg.full_attention_interval = 4;
+        hcfg.max_seq_len = 64;
+        hcfg.n_kv_heads = 2;
+        hcfg.attn_head_dim = 64;
+        hcfg.ssm_n_v_heads = 4;
+        hcfg.ssm_head_dim = 32;
+        hcfg.ssm_conv_channels = 64;
+        hcfg.ssm_conv_kernel = 4;
+
+        iearc::HybridSequenceState st(ctx, hcfg);
+        iearc::PrefixStateCache cache(ctx, hcfg);
+
+        const std::vector<std::int32_t> sys_toks = {1, 2, 3, 4};
+        st.clear(q);
+        st.append_tokens(sys_toks.data(), sys_toks.size());
+        st.set_seq_len(sys_toks.size());
+        cache.save_system(q, sys_toks, st);
+
+        const std::vector<std::int32_t> conv_toks = {1, 2, 3, 4, 10, 11, 12, 13};
+        st.append_tokens(conv_toks.data() + 4, 4);
+        st.set_seq_len(conv_toks.size());
+        cache.save(q, conv_toks, st);
+
+        // Turn 2 continuing same conversation -> hits full 8-token VRAM conversation slot!
+        iearc::HybridSequenceState dst(ctx, hcfg);
+        const std::vector<std::int32_t> turn2 = {1, 2, 3, 4, 10, 11, 12, 13, 20, 21};
+        const std::size_t hit_conv = cache.try_restore(q, turn2, dst);
+        REQUIRE(hit_conv == 8 && dst.seq_len() == 8, "Expected 8-token conversation_prefix VRAM hit!");
+
+        // Brand-new chat with same system prompt -> falls back cleanly to 4-token Host system slot!
+        const std::vector<std::int32_t> new_chat = {1, 2, 3, 4, 99, 100};
+        const std::size_t hit_sys = cache.try_restore(q, new_chat, dst);
+        REQUIRE(hit_sys == 4 && dst.seq_len() == 4, "Expected 4-token system_prefix Host fallback!");
+
+        // 4b. Pure-Attention config (e.g. Qwen3-Coder): partial LCP restore
+        iearc::HybridStateConfig pcfg = hcfg;
+        pcfg.full_attention_interval = 1;
+        iearc::HybridSequenceState pst(ctx, pcfg);
+        iearc::PrefixStateCache pcache(ctx, pcfg);
+        pst.set_seq_len(conv_toks.size());
+        pcache.save(q, conv_toks, pst);
+
+        iearc::HybridSequenceState pdst(ctx, pcfg);
+        const std::vector<std::int32_t> edited = {1, 2, 3, 4, 10, 11, 77, 88};
+        const std::size_t hit_lcp = pcache.try_restore(q, edited, pdst);
+        REQUIRE(hit_lcp == 6 && pdst.seq_len() == 6, "Expected 6-token partial LCP restore on pure-attention model!");
+
+        std::cout << "[PASS] test_dual_slot_prefix_cache (conv=8, sys_fallback=4, pure_attn_lcp=6)\n";
+    }
+
     std::cout << "ALL PHASE-6A SPECULATIVE TESTS PASSED.\n";
     return 0;
 }

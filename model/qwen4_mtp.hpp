@@ -53,8 +53,9 @@ public:
     // Clears MTP KV state & pending_h for a new conversation/prompt.
     void clear(sycl::queue& q);
 
-    // Prefix State Cache integration (host-side snapshot, 0 B extra VRAM!).
+    // Dual-slot Prefix State Cache integration (Host RAM snapshots: conversation + system, 0 B extra VRAM!).
     void save_prefix(sycl::queue& q, const std::vector<std::int32_t>& prefix_tokens);
+    void save_system_prefix(sycl::queue& q, const std::vector<std::int32_t>& system_tokens);
     bool try_restore_prefix(
         sycl::queue& q,
         const std::vector<std::int32_t>& prompt_tokens,
@@ -225,13 +226,24 @@ private:
     UsmBuffer argmax_out_max_;
     UsmBuffer argmax_out_id_;
 
-    // Host-side Prefix State Cache snapshot (0 B VRAM)
-    std::vector<std::int32_t> prefix_tokens_;
-    std::vector<std::uint16_t> prefix_k_;
-    std::vector<std::uint16_t> prefix_v_;
-    std::vector<std::uint16_t> prefix_qsa_raw_;
-    std::vector<std::uint16_t> prefix_qsa_pool_;
-    std::vector<float> prefix_pending_h_;
+    // Dual-slot Host-side Prefix State Cache snapshots (0 B VRAM): conversation + system
+    struct PrefixSlot {
+        std::vector<std::int32_t> tokens;
+        std::vector<std::uint16_t> k;
+        std::vector<std::uint16_t> v;
+        std::vector<std::uint16_t> qsa_raw;
+        std::vector<std::uint16_t> qsa_pool;
+        std::vector<float> pending_h;
+    };
+    void save_prefix_slot(sycl::queue& q, const std::vector<std::int32_t>& tokens, PrefixSlot& slot);
+    bool try_restore_slot(
+        sycl::queue& q,
+        const std::vector<std::int32_t>& prompt_tokens,
+        std::size_t target_cached_prefix,
+        const PrefixSlot& slot);
+
+    PrefixSlot conv_prefix_slot_;
+    PrefixSlot sys_prefix_slot_;
 };
 
 }  // namespace iearc

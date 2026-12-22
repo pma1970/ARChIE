@@ -495,6 +495,9 @@ RenderedChatPrompt render_gemma4_chat_prompt(
         prev_non_tool_role = role;
     }
 
+    // Everything rendered up to the trailing model generation prompt is an exact prefix of the next turn!
+    res.conversation_prefix = p;
+
     if (last_msg_type != "tool_response" && last_msg_type != "tool_call") {
         p.append("<|turn>model\n");
         if (!enable_thinking) {
@@ -864,6 +867,9 @@ RenderedChatPrompt render_qwen35_chat_prompt(
             }
         }
     }
+
+    // Everything rendered up to `<|im_start|>assistant\n` is an exact prefix of the next turn!
+    res.conversation_prefix = p;
 
     p.append("<|im_start|>assistant\n");
     if (is_qwen3_coder) {

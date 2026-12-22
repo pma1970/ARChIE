@@ -9,7 +9,8 @@ namespace iearc::server {
 
 struct RenderedChatPrompt {
     std::string full_prompt;
-    std::string system_prefix;  // Stable system+tools prefix for PrefixStateCache
+    std::string system_prefix;        // Stable system+tools prefix (Host RAM slot)
+    std::string conversation_prefix;  // Full history up to trailing assistant prompt (VRAM slot)
     std::vector<std::string> image_urls;  // OpenAI image_url entries matching <|image_pad|> sentinels
     bool starts_in_thinking = false;
     bool thinking_enabled = false;

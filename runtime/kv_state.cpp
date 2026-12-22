@@ -170,11 +170,113 @@ void HybridSequenceState::copy_from(
     mrope_pos_delta_ = src.mrope_pos_delta_;
 }
 
+void HybridSequenceState::export_to_host(
+    sycl::queue& q,
+    std::size_t prefix_len,
+    HostSnapshot& out) const {
+    if (prefix_len > cfg_.max_seq_len) {
+        throw std::invalid_argument("HybridSequenceState::export_to_host exceeds max_seq_len.");
+    }
+    const std::size_t kv_copy_bytes =
+        prefix_len * cfg_.n_kv_heads * cfg_.attn_head_dim * sizeof(sycl::half);
+    out.k_bytes.resize(k_caches_.size());
+    out.v_bytes.resize(v_caches_.size());
+    for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
+        const int idx = attn_layer_map_[l];
+        if (idx < 0) continue;
+        const std::size_t i = static_cast<std::size_t>(idx);
+        const std::size_t bytes = cfg_.layer_is_swa(l)
+            ? std::min(k_caches_[i].bytes(),
+                       prefix_len * cfg_.n_kv_heads_swa * cfg_.attn_head_dim_swa * sizeof(sycl::half))
+            : kv_copy_bytes;
+        out.k_bytes[i].resize(bytes);
+        out.v_bytes[i].resize(bytes);
+        if (bytes > 0) {
+            q.memcpy(out.k_bytes[i].data(), k_caches_[i].data(), bytes);
+            q.memcpy(out.v_bytes[i].data(), v_caches_[i].data(), bytes);
+        }
+    }
+    out.qsa_raw_bytes.resize(qsa_k_raw_caches_.size());
+    out.qsa_pool_bytes.resize(qsa_k_pool_caches_.size());
+    if (!qsa_k_raw_caches_.empty() && prefix_len > 0) {
+        const std::size_t raw_copy = prefix_len * cfg_.qsa_idx_dim * sizeof(sycl::half);
+        const std::size_t pool_copy = (prefix_len / cfg_.qsa_kpool) * cfg_.qsa_idx_dim * sizeof(sycl::half);
+        for (std::size_t i = 0; i < qsa_k_raw_caches_.size(); ++i) {
+            out.qsa_raw_bytes[i].resize(raw_copy);
+            q.memcpy(out.qsa_raw_bytes[i].data(), qsa_k_raw_caches_[i].data(), raw_copy);
+            out.qsa_pool_bytes[i].resize(pool_copy);
+            if (pool_copy > 0) {
+                q.memcpy(out.qsa_pool_bytes[i].data(), qsa_k_pool_caches_[i].data(), pool_copy);
+            }
+        }
+    }
+    out.ssm_bytes.resize(ssm_states_.size());
+    out.conv_bytes.resize(conv_states_.size());
+    for (std::size_t i = 0; i < ssm_states_.size(); ++i) {
+        out.ssm_bytes[i].resize(ssm_layer_bytes_);
+        out.conv_bytes[i].resize(conv_layer_bytes_);
+        q.memcpy(out.ssm_bytes[i].data(), ssm_states_[i].data(), ssm_layer_bytes_);
+        q.memcpy(out.conv_bytes[i].data(), conv_states_[i].data(), conv_layer_bytes_);
+    }
+    if (ple_conv_state_.valid()) {
+        out.ple_conv_bytes.resize(ple_conv_state_.bytes());
+        q.memcpy(out.ple_conv_bytes.data(), ple_conv_state_.data(), ple_conv_state_.bytes());
+    } else {
+        out.ple_conv_bytes.clear();
+    }
+    out.token_history.assign(
+        token_history_.begin(),
+        token_history_.begin() + std::min(prefix_len, token_history_.size()));
+    out.seq_len = prefix_len;
+    out.mrope_pos_delta = mrope_pos_delta_;
+    q.wait_and_throw();
+}
+
+void HybridSequenceState::import_from_host(sycl::queue& q, const HostSnapshot& src) {
+    if (src.seq_len > cfg_.max_seq_len) {
+        throw std::invalid_argument("HybridSequenceState::import_from_host exceeds max_seq_len.");
+    }
+    for (std::size_t i = 0; i < k_caches_.size() && i < src.k_bytes.size(); ++i) {
+        if (!src.k_bytes[i].empty()) {
+            q.memcpy(k_caches_[i].data(), src.k_bytes[i].data(), src.k_bytes[i].size());
+            q.memcpy(v_caches_[i].data(), src.v_bytes[i].data(), src.v_bytes[i].size());
+        }
+    }
+    for (std::size_t i = 0; i < qsa_k_raw_caches_.size() && i < src.qsa_raw_bytes.size(); ++i) {
+        if (!src.qsa_raw_bytes[i].empty()) {
+            q.memcpy(qsa_k_raw_caches_[i].data(), src.qsa_raw_bytes[i].data(), src.qsa_raw_bytes[i].size());
+        }
+        if (!src.qsa_pool_bytes[i].empty()) {
+            q.memcpy(qsa_k_pool_caches_[i].data(), src.qsa_pool_bytes[i].data(), src.qsa_pool_bytes[i].size());
+        }
+    }
+    for (std::size_t i = 0; i < ssm_states_.size() && i < src.ssm_bytes.size(); ++i) {
+        q.memcpy(ssm_states_[i].data(), src.ssm_bytes[i].data(), ssm_layer_bytes_);
+        q.memcpy(conv_states_[i].data(), src.conv_bytes[i].data(), conv_layer_bytes_);
+    }
+    if (ple_conv_state_.valid() && !src.ple_conv_bytes.empty()) {
+        q.memcpy(ple_conv_state_.data(), src.ple_conv_bytes.data(), ple_conv_state_.bytes());
+    }
+    token_history_ = src.token_history;
+    seq_len_ = src.seq_len;
+    mrope_pos_delta_ = src.mrope_pos_delta;
+    q.wait_and_throw();
+}
+
 PrefixStateCache::PrefixStateCache(
     DeviceContext& ctx,
     const HybridStateConfig& cfg,
     MemoryTracker* tracker)
     : snapshot_(ctx, cfg, tracker) {}
+
+bool PrefixStateCache::supports_partial_lcp() const noexcept {
+    const auto& cfg = snapshot_.config();
+    if (cfg.is_gemma4 || cfg.ple_conv_channels > 0) return false;
+    for (std::size_t l = 0; l < cfg.n_layers; ++l) {
+        if (!cfg.is_full_attention_layer(l)) return false;
+    }
+    return true;
+}
 
 void PrefixStateCache::save(
     sycl::queue& q,
@@ -188,21 +290,66 @@ void PrefixStateCache::save(
     cached_tokens_ = prefix_tokens;
 }
 
+void PrefixStateCache::save_system(
+    sycl::queue& q,
+    const std::vector<std::int32_t>& system_tokens,
+    const HybridSequenceState& src) {
+    if (system_tokens.empty() || system_tokens.size() > snapshot_.config().max_seq_len) {
+        return;
+    }
+    if (sys_cached_tokens_ == system_tokens) {
+        return;  // Already cached in Host RAM
+    }
+    src.export_to_host(q, system_tokens.size(), sys_snapshot_);
+    sys_cached_tokens_ = system_tokens;
+}
+
 std::size_t PrefixStateCache::try_restore(
     sycl::queue& q,
     const std::vector<std::int32_t>& prompt_tokens,
     HybridSequenceState& dst) const {
-    if (cached_tokens_.empty() || prompt_tokens.size() <= cached_tokens_.size()) {
-        // Must leave at least 1 token to run forward and produce logits
-        return 0;
-    }
-    for (std::size_t i = 0; i < cached_tokens_.size(); ++i) {
-        if (prompt_tokens[i] != cached_tokens_[i]) {
-            return 0;
+    if (prompt_tokens.size() <= 1) return 0;
+
+    // 1. Check Primary VRAM slot (conversation_prefix)
+    std::size_t conv_match = 0;
+    if (!cached_tokens_.empty()) {
+        const std::size_t max_cmp = std::min(cached_tokens_.size(), prompt_tokens.size() - 1);
+        std::size_t lcp = 0;
+        while (lcp < max_cmp && prompt_tokens[lcp] == cached_tokens_[lcp]) {
+            ++lcp;
+        }
+        if (supports_partial_lcp()) {
+            conv_match = lcp;
+        } else if (lcp == cached_tokens_.size()) {
+            conv_match = cached_tokens_.size();
         }
     }
-    dst.copy_from(q, snapshot_, cached_tokens_.size());
-    return cached_tokens_.size();
+
+    // 2. Check Secondary Host RAM slot (system_prefix)
+    std::size_t sys_match = 0;
+    if (!sys_cached_tokens_.empty() && prompt_tokens.size() > sys_cached_tokens_.size()) {
+        bool eq = true;
+        for (std::size_t i = 0; i < sys_cached_tokens_.size(); ++i) {
+            if (prompt_tokens[i] != sys_cached_tokens_[i]) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) {
+            sys_match = sys_cached_tokens_.size();
+        }
+    }
+
+    // 3. Restore whichever slot yields the longest valid prefix reuse!
+    if (conv_match >= sys_match && conv_match > 0) {
+        dst.copy_from(q, snapshot_, conv_match);
+        return conv_match;
+    }
+    if (sys_match > 0) {
+        dst.import_from_host(q, sys_snapshot_);
+        return sys_match;
+    }
+    return 0;
 }
 
 SpecCheckpointBuffer::SpecCheckpointBuffer(

@@ -151,6 +151,22 @@ public:
     // Copy/restore exact prefix state snapshot (for PrefixStateCache)
     void copy_from(sycl::queue& q, const HybridSequenceState& src, std::size_t prefix_len);
 
+    // Zero-VRAM Host RAM snapshot container for secondary system_prefix slot
+    struct HostSnapshot {
+        std::size_t seq_len = 0;
+        std::int64_t mrope_pos_delta = 0;
+        std::vector<std::vector<std::uint8_t>> k_bytes;
+        std::vector<std::vector<std::uint8_t>> v_bytes;
+        std::vector<std::vector<std::uint8_t>> qsa_raw_bytes;
+        std::vector<std::vector<std::uint8_t>> qsa_pool_bytes;
+        std::vector<std::vector<std::uint8_t>> ssm_bytes;
+        std::vector<std::vector<std::uint8_t>> conv_bytes;
+        std::vector<std::uint8_t> ple_conv_bytes;
+        std::vector<std::int32_t> token_history;
+    };
+    void export_to_host(sycl::queue& q, std::size_t prefix_len, HostSnapshot& out) const;
+    void import_from_host(sycl::queue& q, const HostSnapshot& src);
+
 private:
     HybridStateConfig cfg_;
     std::size_t seq_len_ = 0;
@@ -174,9 +190,12 @@ private:
     std::vector<std::int32_t> token_history_;
 };
 
-// Single-slot Prefix KV + Recurrent State Cache for coding agents (OpenCode / Pi):
-// Caches a complete GPU snapshot at a fixed prefix token sequence so repeated system/repo
-// prefixes skip prefill entirely.
+// Dual-Slot Prefix KV + Recurrent State Cache for coding agents (OpenCode / Pi):
+//   - Primary Slot (USM Device VRAM): latest full conversation_prefix (e.g. 18K -> 22K -> 28K tokens!)
+//     Restores in ~2-4 ms D2D so multi-turn tool-use loops skip 95-99% of prefill!
+//     (Pure-attention models like Qwen3-Coder also support partial longest-common-prefix restore!)
+//   - Secondary Slot (Host RAM, 0 B extra VRAM!): stable system+tools prefix so starting a brand-new
+//     chat session still hits the ~5K system prompt cache in ~5 ms H2D!
 class PrefixStateCache {
 public:
     PrefixStateCache(
@@ -184,23 +203,36 @@ public:
         const HybridStateConfig& cfg,
         MemoryTracker* tracker = nullptr);
 
-    // Saves current state corresponding to `prefix_tokens`
+    // Saves full conversation prefix into Primary VRAM slot
     void save(sycl::queue& q, const std::vector<std::int32_t>& prefix_tokens,
               const HybridSequenceState& src);
 
-    // If `prompt_tokens` starts with the cached `prefix_tokens`, restores state into `dst`
-    // and returns the number of skipped tokens; otherwise returns 0.
+    // Saves stable system+tools prefix into Secondary Host RAM slot (0 B VRAM; skipped if unchanged)
+    void save_system(sycl::queue& q, const std::vector<std::int32_t>& system_tokens,
+                     const HybridSequenceState& src);
+
+    // Restores whichever slot (Primary VRAM or Secondary Host) gives the longest valid match
+    // strictly shorter than `prompt_tokens.size()` and returns the number of skipped tokens.
     std::size_t try_restore(
         sycl::queue& q,
         const std::vector<std::int32_t>& prompt_tokens,
         HybridSequenceState& dst) const;
 
-    void invalidate() noexcept { cached_tokens_.clear(); }
+    void invalidate() noexcept {
+        cached_tokens_.clear();
+        sys_cached_tokens_.clear();
+    }
     std::size_t cached_len() const noexcept { return cached_tokens_.size(); }
+    std::size_t system_cached_len() const noexcept { return sys_cached_tokens_.size(); }
 
 private:
+    bool supports_partial_lcp() const noexcept;
+
     std::vector<std::int32_t> cached_tokens_;
     HybridSequenceState snapshot_;
+
+    std::vector<std::int32_t> sys_cached_tokens_;
+    HybridSequenceState::HostSnapshot sys_snapshot_;
 };
 
 // Lightweight GPU checkpoint ring for zero-replay speculative decoding rollback on hybrid SSM layers.

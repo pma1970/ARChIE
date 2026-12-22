@@ -270,52 +270,75 @@ void Qwen4MtpDrafter::clear(sycl::queue& q) {
     }
 }
 
-void Qwen4MtpDrafter::save_prefix(sycl::queue& q, const std::vector<std::int32_t>& prefix_tokens) {
+void Qwen4MtpDrafter::save_prefix_slot(
+    sycl::queue& q,
+    const std::vector<std::int32_t>& prefix_tokens,
+    PrefixSlot& slot) {
     if (!loaded_ || prefix_tokens.empty() || seq_len_ != prefix_tokens.size()) {
         return;
     }
     const std::size_t n = prefix_tokens.size();
     const std::size_t kv_elems = n * n_kv_heads_ * head_dim_;
-    prefix_tokens_ = prefix_tokens;
-    prefix_k_.resize(kv_elems);
-    prefix_v_.resize(kv_elems);
-    prefix_pending_h_.resize(hc_dim_);
-    q.memcpy(prefix_k_.data(), k_cache_.data(), kv_elems * sizeof(std::uint16_t));
-    q.memcpy(prefix_v_.data(), v_cache_.data(), kv_elems * sizeof(std::uint16_t));
-    q.memcpy(prefix_pending_h_.data(), pending_h_dev_.data(), hc_dim_ * sizeof(float));
+    slot.tokens = prefix_tokens;
+    slot.k.resize(kv_elems);
+    slot.v.resize(kv_elems);
+    slot.pending_h.resize(hc_dim_);
+    q.memcpy(slot.k.data(), k_cache_.data(), kv_elems * sizeof(std::uint16_t));
+    q.memcpy(slot.v.data(), v_cache_.data(), kv_elems * sizeof(std::uint16_t));
+    q.memcpy(slot.pending_h.data(), pending_h_dev_.data(), hc_dim_ * sizeof(float));
     if (qsa_k_raw_cache_.valid() && qsa_k_pool_cache_.valid() && qsa_kpool_ > 0) {
         const std::size_t raw_elems = n * qsa_idx_dim_;
         const std::size_t pool_elems = ((n + qsa_kpool_ - 1) / qsa_kpool_) * qsa_idx_dim_;
-        prefix_qsa_raw_.resize(raw_elems);
-        prefix_qsa_pool_.resize(pool_elems);
-        q.memcpy(prefix_qsa_raw_.data(), qsa_k_raw_cache_.data(), raw_elems * sizeof(std::uint16_t));
-        q.memcpy(prefix_qsa_pool_.data(), qsa_k_pool_cache_.data(), pool_elems * sizeof(std::uint16_t));
+        slot.qsa_raw.resize(raw_elems);
+        slot.qsa_pool.resize(pool_elems);
+        q.memcpy(slot.qsa_raw.data(), qsa_k_raw_cache_.data(), raw_elems * sizeof(std::uint16_t));
+        q.memcpy(slot.qsa_pool.data(), qsa_k_pool_cache_.data(), pool_elems * sizeof(std::uint16_t));
     }
     q.wait_and_throw();
+}
+
+void Qwen4MtpDrafter::save_prefix(sycl::queue& q, const std::vector<std::int32_t>& prefix_tokens) {
+    save_prefix_slot(q, prefix_tokens, conv_prefix_slot_);
+}
+
+void Qwen4MtpDrafter::save_system_prefix(sycl::queue& q, const std::vector<std::int32_t>& system_tokens) {
+    if (sys_prefix_slot_.tokens == system_tokens) return;
+    save_prefix_slot(q, system_tokens, sys_prefix_slot_);
+}
+
+bool Qwen4MtpDrafter::try_restore_slot(
+    sycl::queue& q,
+    const std::vector<std::int32_t>& prompt_tokens,
+    std::size_t target_cached_prefix,
+    const PrefixSlot& slot) {
+    if (!loaded_ || target_cached_prefix == 0 || slot.tokens.size() != target_cached_prefix ||
+        prompt_tokens.size() < target_cached_prefix) {
+        return false;
+    }
+    for (std::size_t i = 0; i < target_cached_prefix; ++i) {
+        if (prompt_tokens[i] != slot.tokens[i]) return false;
+    }
+    const std::size_t kv_elems = target_cached_prefix * n_kv_heads_ * head_dim_;
+    q.memcpy(k_cache_.data(), slot.k.data(), kv_elems * sizeof(std::uint16_t));
+    q.memcpy(v_cache_.data(), slot.v.data(), kv_elems * sizeof(std::uint16_t));
+    q.memcpy(pending_h_dev_.data(), slot.pending_h.data(), hc_dim_ * sizeof(float));
+    if (qsa_k_raw_cache_.valid() && !slot.qsa_raw.empty()) {
+        q.memcpy(qsa_k_raw_cache_.data(), slot.qsa_raw.data(), slot.qsa_raw.size() * sizeof(std::uint16_t));
+        q.memcpy(qsa_k_pool_cache_.data(), slot.qsa_pool.data(), slot.qsa_pool.size() * sizeof(std::uint16_t));
+    }
+    q.wait_and_throw();
+    seq_len_ = target_cached_prefix;
+    return true;
 }
 
 bool Qwen4MtpDrafter::try_restore_prefix(
     sycl::queue& q,
     const std::vector<std::int32_t>& prompt_tokens,
     std::size_t target_cached_prefix) {
-    if (!loaded_ || target_cached_prefix == 0 || prefix_tokens_.size() != target_cached_prefix ||
-        prompt_tokens.size() < target_cached_prefix) {
-        return false;
+    if (try_restore_slot(q, prompt_tokens, target_cached_prefix, conv_prefix_slot_)) {
+        return true;
     }
-    for (std::size_t i = 0; i < target_cached_prefix; ++i) {
-        if (prompt_tokens[i] != prefix_tokens_[i]) return false;
-    }
-    const std::size_t kv_elems = target_cached_prefix * n_kv_heads_ * head_dim_;
-    q.memcpy(k_cache_.data(), prefix_k_.data(), kv_elems * sizeof(std::uint16_t));
-    q.memcpy(v_cache_.data(), prefix_v_.data(), kv_elems * sizeof(std::uint16_t));
-    q.memcpy(pending_h_dev_.data(), prefix_pending_h_.data(), hc_dim_ * sizeof(float));
-    if (qsa_k_raw_cache_.valid() && !prefix_qsa_raw_.empty()) {
-        q.memcpy(qsa_k_raw_cache_.data(), prefix_qsa_raw_.data(), prefix_qsa_raw_.size() * sizeof(std::uint16_t));
-        q.memcpy(qsa_k_pool_cache_.data(), prefix_qsa_pool_.data(), prefix_qsa_pool_.size() * sizeof(std::uint16_t));
-    }
-    q.wait_and_throw();
-    seq_len_ = target_cached_prefix;
-    return true;
+    return try_restore_slot(q, prompt_tokens, target_cached_prefix, sys_prefix_slot_);
 }
 
 void Qwen4MtpDrafter::run_block(

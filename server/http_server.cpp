@@ -945,8 +945,9 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                         ++metrics_.prefix_cache_hits;
                         telemetry_.prefix_cache_hits.fetch_add(1, std::memory_order_relaxed);
                         telemetry_.prefix_tokens_saved.fetch_add(cached_prefix, std::memory_order_relaxed);
-                    } else if (!rendered.system_prefix.empty()) {
-                        // Prefill system+tools prefix first and snapshot it for future turns!
+                    } else if (!rendered.system_prefix.empty() && !has_vision) {
+                        // Cold miss: prefill system+tools prefix first and snapshot into Host RAM slot (0 B VRAM!)
+                        // so even starting a brand-new chat session always gets instant system-prompt reuse!
                         std::vector<std::int32_t> sys_toks =
                             tokenizer_->encode(rendered.system_prefix, /*parse_special=*/true);
                         if (!sys_toks.empty() && sys_toks.size() < prompt_tokens.size()) {
@@ -961,9 +962,9 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                                 const float* sys_ok = model_->forward(
                                     sys_toks.data(), sys_toks.size(), *state_, keepalive_and_check, /*compute_logits=*/false);
                                 if (sys_ok != nullptr) {
-                                    prefix_cache_->save(ctx_.queue(), sys_toks, *state_);
+                                    prefix_cache_->save_system(ctx_.queue(), sys_toks, *state_);
                                     if (qwen4_mtp_drafter_ && qwen4_mtp_drafter_->is_loaded()) {
-                                        qwen4_mtp_drafter_->save_prefix(ctx_.queue(), sys_toks);
+                                        qwen4_mtp_drafter_->save_system_prefix(ctx_.queue(), sys_toks);
                                     }
                                     cached_prefix = sys_toks.size();
                                 } else {
@@ -988,19 +989,58 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     continue;
                 }
 
-                // Prefill remaining tokens (with mid-prefill keepalive & cooperative abort!)
+                // Prefill remaining tokens (with Full Conversation Prefix Cache snapshot before trailing assistant tag!)
                 const auto t_prefill_start = std::chrono::steady_clock::now();
                 const std::size_t rem_tokens = prompt_tokens.size() - cached_prefix;
-                const float* logits = has_vision
-                    ? model_->forward_multimodal(
-                          prompt_tokens.data() + cached_prefix,
-                          custom_embds.data() + cached_prefix * model_->config().hidden_size,
-                          custom_mask.data() + cached_prefix,
-                          rem_tokens, *state_,
-                          mrope_pos.data() + cached_prefix * 3,
-                          keepalive_and_check)
-                    : model_->forward(
-                          prompt_tokens.data() + cached_prefix, rem_tokens, *state_, keepalive_and_check);
+                const float* logits = nullptr;
+
+                std::size_t conv_prefix_len = 0;
+                if (cfg_.enable_prefix_cache && !has_vision && !rendered.conversation_prefix.empty()) {
+                    const std::vector<std::int32_t> conv_toks =
+                        tokenizer_->encode(rendered.conversation_prefix, /*parse_special=*/true);
+                    if (conv_toks.size() > cached_prefix && conv_toks.size() < prompt_tokens.size()) {
+                        bool matches = true;
+                        for (std::size_t i = 0; i < conv_toks.size(); ++i) {
+                            if (conv_toks[i] != prompt_tokens[i]) {
+                                matches = false;
+                                break;
+                            }
+                        }
+                        if (matches) conv_prefix_len = conv_toks.size();
+                    }
+                }
+
+                if (has_vision) {
+                    logits = model_->forward_multimodal(
+                        prompt_tokens.data() + cached_prefix,
+                        custom_embds.data() + cached_prefix * model_->config().hidden_size,
+                        custom_mask.data() + cached_prefix,
+                        rem_tokens, *state_,
+                        mrope_pos.data() + cached_prefix * 3,
+                        keepalive_and_check);
+                } else if (conv_prefix_len > cached_prefix) {
+                    // Stage 1: Prefill up to end of conversation history (before `<|im_start|>assistant\n`)
+                    const float* ok_conv = model_->forward(
+                        prompt_tokens.data() + cached_prefix, conv_prefix_len - cached_prefix,
+                        *state_, keepalive_and_check, /*compute_logits=*/false);
+                    if (ok_conv != nullptr && !aborted) {
+                        // Snapshot full conversation prefix into Primary VRAM slot (~2-4 ms D2D!) so next
+                        // OpenCode/Pi tool-use turn skips 95-99% of prefill!
+                        std::vector<std::int32_t> conv_slice(
+                            prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(conv_prefix_len));
+                        prefix_cache_->save(ctx_.queue(), conv_slice, *state_);
+                        if (qwen4_mtp_drafter_ && qwen4_mtp_drafter_->is_loaded()) {
+                            qwen4_mtp_drafter_->save_prefix(ctx_.queue(), conv_slice);
+                        }
+                        // Stage 2: Prefill only the 3-6 trailing generation tokens to compute logits
+                        logits = model_->forward(
+                            prompt_tokens.data() + conv_prefix_len, prompt_tokens.size() - conv_prefix_len,
+                            *state_, keepalive_and_check, /*compute_logits=*/true);
+                    }
+                } else {
+                    logits = model_->forward(
+                        prompt_tokens.data() + cached_prefix, rem_tokens, *state_, keepalive_and_check);
+                }
                 if (logits == nullptr || aborted) {
                     ++metrics_.aborted_requests;
                     telemetry_.aborted_requests.fetch_add(1, std::memory_order_relaxed);

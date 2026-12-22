@@ -70,6 +70,7 @@ struct LiveTelemetry {
     bool prefix_cache_enabled = true;
     bool speculative_enabled = true;
     bool vision_enabled = false;
+    bool mtp_enabled = false;
     bool ple_enabled = false;
     bool thinking_enabled = true;
 

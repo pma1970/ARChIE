@@ -368,6 +368,7 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
     spec_ckpt_.reset();
     prefix_cache_.reset();
     state_.reset();
+    mtp_drafter_.reset();
     vision_encoder_.reset();
     model_.reset();
     tokenizer_.reset();
@@ -383,11 +384,15 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
     // Auto-resolve Qwen 4 PLE & Vision GGUFs so swapping Gemma 4 -> Qwen 4 seamlessly enables PLE + Vision!
     std::string effective_ple;
     std::string effective_mmproj;
+    std::string effective_mtp;
     std::error_code ec;
     const std::string user_home = get_env_str("USERPROFILE");
     const fs::path default_q4_dir = user_home.empty()
         ? fs::path()
         : (fs::path(user_home) / ".lmstudio" / "models" / "unsloth" / "Qwen4-35B-A3B-GGUF");
+    const fs::path default_g4_dir = user_home.empty()
+        ? fs::path()
+        : (fs::path(user_home) / ".lmstudio" / "models" / "unsloth" / "gemma-4-26B-A4B-it-qat-GGUF");
 
     if (pre_cfg.has_ple) {
         if (!cfg_.ple_gguf_path.empty() && fs::exists(cfg_.ple_gguf_path, ec)) {
@@ -405,14 +410,35 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
             if (fs::exists(cand, ec)) effective_mmproj = cand.string();
         }
     }
+    if (pre_cfg.is_gemma4() && cfg_.enable_speculative) {
+        if (!cfg_.mtp_gguf_path.empty() && fs::exists(cfg_.mtp_gguf_path, ec)) {
+            effective_mtp = cfg_.mtp_gguf_path;
+        } else {
+            const fs::path model_dir = fs::path(model_path).parent_path();
+            const std::vector<fs::path> cands = {
+                default_g4_dir / "mtp-gemma-4-26B-A4B-it-Q4_0.gguf",
+                default_g4_dir / "mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+                model_dir / "mtp-gemma-4-26B-A4B-it-Q4_0.gguf",
+                model_dir / "mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+            };
+            for (const auto& c : cands) {
+                if (!c.empty() && fs::exists(c, ec)) {
+                    effective_mtp = c.string();
+                    break;
+                }
+            }
+        }
+    }
 
     const std::uint64_t state_bytes =
         state_cfg.estimate_state_bytes() * (cfg_.enable_prefix_cache ? 2ULL : 1ULL);
+    const std::size_t max_ckpt_draft = Qwen35Model::kMaxVerifyTokens - 1;
     const std::uint64_t spec_bytes =
-        cfg_.enable_speculative ? state_cfg.estimate_spec_checkpoint_bytes(4) : 0ULL;
+        cfg_.enable_speculative ? state_cfg.estimate_spec_checkpoint_bytes(max_ckpt_draft) : 0ULL;
     const std::uint64_t vision_bytes = effective_mmproj.empty() ? 0ULL : (200ULL * 1024ULL * 1024ULL);
+    const std::uint64_t mtp_bytes = effective_mtp.empty() ? 0ULL : (320ULL * 1024ULL * 1024ULL);
     const std::uint64_t safety_margin = 450ULL * 1024ULL * 1024ULL;
-    const std::uint64_t headroom_bytes = state_bytes + spec_bytes + vision_bytes + safety_margin;
+    const std::uint64_t headroom_bytes = state_bytes + spec_bytes + vision_bytes + mtp_bytes + safety_margin;
 
     auto new_model = std::make_unique<Qwen35Model>(
         ctx_, *new_file, cfg_.prefill_chunk, AllocKind::Device, &tracker_, effective_ple, headroom_bytes);
@@ -422,6 +448,11 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
         new_vision = std::make_unique<vision::QwenVisionEncoder>(
             vision::QwenVisionEncoder::load_gguf(ctx_, effective_mmproj, &tracker_));
     }
+    std::unique_ptr<Gemma4MtpDrafter> new_mtp;
+    if (!effective_mtp.empty()) {
+        new_mtp = std::make_unique<Gemma4MtpDrafter>(
+            Gemma4MtpDrafter::load_gguf(ctx_, effective_mtp, &tracker_));
+    }
 
     auto new_state = std::make_unique<HybridSequenceState>(
         ctx_, new_model->config().to_state_config(cfg_.max_seq_len), &tracker_);
@@ -430,13 +461,14 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
     std::unique_ptr<SpecCheckpointBuffer> new_spec;
     if (cfg_.enable_speculative) {
         new_spec = std::make_unique<SpecCheckpointBuffer>(
-            ctx_, new_model->config().to_state_config(cfg_.max_seq_len), 4, &tracker_);
+            ctx_, new_model->config().to_state_config(cfg_.max_seq_len), max_ckpt_draft, &tracker_);
     }
 
     file_ = std::move(new_file);
     tokenizer_ = std::move(new_tok);
     model_ = std::move(new_model);
     vision_encoder_ = std::move(new_vision);
+    mtp_drafter_ = std::move(new_mtp);
     state_ = std::move(new_state);
     prefix_cache_ = std::move(new_prefix);
     spec_ckpt_ = std::move(new_spec);
@@ -464,6 +496,7 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
         telemetry_.mmap_weight_bytes = model_->mmap_weight_bytes();
         telemetry_.active_weight_bytes = model_->active_weight_bytes();
         telemetry_.vision_enabled = (vision_encoder_ != nullptr && vision_encoder_->is_loaded());
+        telemetry_.mtp_enabled = (mtp_drafter_ != nullptr && mtp_drafter_->is_loaded());
         telemetry_.ple_enabled = model_->config().has_ple && !effective_ple.empty();
         telemetry_.swapping_to_model.clear();
     }
@@ -995,10 +1028,13 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 std::vector<std::int32_t> recent = prompt_tokens;
 
                 const bool use_spec = cfg_.enable_speculative && spec_ckpt_ != nullptr;
+                const bool use_mtp = use_spec && mtp_drafter_ != nullptr &&
+                                     mtp_drafter_->is_loaded() && model_->config().is_gemma4();
                 NGramDrafter drafter(/*max_draft=*/4, /*min_ngram=*/2, /*max_ngram=*/4);
                 SpeculativeStats spec_stats{};
                 std::vector<std::int32_t> draft_toks;
                 std::vector<std::int32_t> verify_batch;
+                std::size_t last_hidden_row = 0;
 
                 // Thinking budget enforcement for `reasoning_effort` (low=512, medium=2048, high=unlimited)
                 const int think_budget = rendered.thinking_budget_tokens;
@@ -1086,6 +1122,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                             }
                             if (!keep_going) break;
                             logits = model_->forward(inject.data(), inject.size(), *state_);
+                            last_hidden_row = 0;
                             next_tok = model_->sample_logits(sampler, &recent);
                             keep_going = emit_single_token(next_tok);
                             continue;
@@ -1093,14 +1130,20 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     }
 
                     if (use_spec && !need_force_close_think) {
-                        drafter.draft(recent, draft_toks);
-                        const std::size_t max_allowed = std::min<std::size_t>(
-                            draft_toks.size(),
-                            std::min<std::size_t>(
-                                static_cast<std::size_t>(max_tokens) - n_gen - 1,
-                                (cfg_.max_seq_len > state_->seq_len() + 1)
-                                    ? (cfg_.max_seq_len - state_->seq_len() - 1)
-                                    : 0));
+                        const std::size_t remaining_budget = std::min<std::size_t>(
+                            static_cast<std::size_t>(max_tokens) - n_gen - 1,
+                            (cfg_.max_seq_len > state_->seq_len() + 1)
+                                ? (cfg_.max_seq_len - state_->seq_len() - 1)
+                                : 0);
+                        if (use_mtp) {
+                            const std::size_t k_draft = std::min(cfg_.mtp_max_draft, remaining_budget);
+                            mtp_drafter_->draft(
+                                *model_, *state_, next_tok, model_->last_hidden_device(last_hidden_row),
+                                k_draft, draft_toks, tokenizer_->eos_token_id(), tokenizer_->eot_token_id());
+                        } else {
+                            drafter.draft(recent, draft_toks);
+                        }
+                        const std::size_t max_allowed = std::min(draft_toks.size(), remaining_budget);
                         if (max_allowed > 0) {
                             draft_toks.resize(max_allowed);
                             verify_batch.clear();
@@ -1139,6 +1182,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                                         ctx_.queue(), n_acc, *state_, start_seq + n_acc + 1);
                                     ctx_.sync();
                                 }
+                                last_hidden_row = n_acc;
                                 next_tok = bonus_tok;
                                 if (static_cast<int>(n_gen) < max_tokens) {
                                     keep_going = emit_single_token(next_tok);
@@ -1150,6 +1194,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     }
 
                     logits = model_->forward(&next_tok, 1, *state_);
+                    last_hidden_row = 0;
                     next_tok = model_->sample_logits(sampler, &recent);
                     keep_going = emit_single_token(next_tok);
                 }

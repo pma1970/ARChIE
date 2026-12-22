@@ -186,7 +186,18 @@ public:
     // Evaluates all `n_tokens` in ONE batched pass (reading weights once!), records optional
     // per-token SSM/Conv1D checkpoints in `checkpoints`, and returns host-readable logits
     // of shape [n_tokens, vocab_size].
-    static constexpr std::size_t kMaxVerifyTokens = 5;  // 1 current + up to 4 draft tokens
+    static constexpr std::size_t kMaxVerifyTokens = 6;  // 1 current + up to 5 draft tokens
+
+    // Returns device pointer to post-output_norm hidden state row [hidden_size] from the
+    // most recent forward / forward_verify call (used by Gemma 4 MTP Assistant drafter).
+    const float* last_hidden_device(std::size_t row = 0) const noexcept {
+        return last_hidden_buf_.valid()
+            ? (last_hidden_buf_.as<float>() + row * cfg_.hidden_size)
+            : nullptr;
+    }
+
+    // Looks up a single token embedding and scales by `scale` directly into `dst_dev` [hidden_size].
+    void embed_single_token_scaled(std::int32_t token_id, float scale, float* dst_dev);
     const float* forward_verify(
         const std::int32_t* token_ids,
         std::size_t n_tokens,
@@ -336,7 +347,8 @@ private:
     UsmBuffer attn_out_buf_;    // Device [max_prefill_chunk, max(n_q_heads*head_dim, ssm_inner)]
     UsmBuffer ffn_gate_buf_;    // Device [max_prefill_chunk, max(intermediate, shexp_inter)]
     UsmBuffer ffn_up_buf_;      // Device [max_prefill_chunk, max(intermediate, shexp_inter)]
-    UsmBuffer logits_buf_;      // Shared [kMaxVerifyTokens * vocab_size]
+    UsmBuffer logits_buf_;      // Device [kMaxVerifyTokens * vocab_size]
+    UsmBuffer last_hidden_buf_; // Device [kMaxVerifyTokens * hidden_size] (post-output_norm for MTP)
 
     // MoE scratch buffers (allocated only when cfg_.is_moe())
     UsmBuffer moe_router_logits_;  // Device [max_prefill_chunk, expert_count]

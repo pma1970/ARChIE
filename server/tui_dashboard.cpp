@@ -511,7 +511,7 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
     std::size_t snap_cache_slots = 0;
     std::size_t snap_max_seq = 1;
     std::uint64_t snap_dev_w = 0, snap_mmap_w = 0, snap_tot_w = 0, snap_act_w = 0, snap_cache_bytes = 0;
-    bool snap_ple = false, snap_vision = false;
+    bool snap_ple = false, snap_vision = false, snap_mtp = false;
     {
         std::lock_guard<std::mutex> lock(telemetry_.history_mu);
         snap_model_id = telemetry_.model_id;
@@ -532,6 +532,7 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
         snap_act_w = telemetry_.active_weight_bytes;
         snap_ple = telemetry_.ple_enabled;
         snap_vision = telemetry_.vision_enabled;
+        snap_mtp = telemetry_.mtp_enabled;
     }
     const std::size_t max_seq = snap_max_seq;
     const double gen_pct = (st == ModelRunState::Generating)
@@ -707,8 +708,8 @@ std::string TuiDashboard::render_frame(int term_w, int term_h) {
             build_card(
                 "Speculative",
                 telemetry_.speculative_enabled ? (fmt_fixed(spec_pct, 1) + " % acc") : "OFF",
-                fmt_commas(sa) + " / " + fmt_commas(sd) + " N-Gram",
-                make_sparkline(hist_spec_, inner_g, 50.0, pal.fg_acc, pal.fg_trk),
+                fmt_commas(sa) + " / " + fmt_commas(sd) + (snap_mtp ? " MTP" : " N-Gram"),
+                make_sparkline(hist_spec_, inner_g, 100.0, pal.fg_acc, pal.fg_trk),
                 card_w, pal),
             build_card(
                 "Prefix Cache",

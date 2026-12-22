@@ -1,6 +1,7 @@
 #include "core/device_context.hpp"
 #include "core/log.hpp"
 #include "core/memory.hpp"
+#include "model/gemma4_mtp.hpp"
 #include "model/q4arc_loader.hpp"
 #include "model/qwen35_model.hpp"
 #include "model/tokenizer.hpp"
@@ -47,6 +48,8 @@ void print_usage() {
         << "  --repeat-penalty <f>    Repetition penalty (default: 1.0)\n"
         << "  --seed <N>              RNG seed (default: 42)\n"
         << "  --speculative           Enable lossless N-Gram prompt-lookup speculative decoding\n"
+        << "  --mtp <file.gguf>       Optional Gemma 4 MTP Assistant GGUF (auto-enables MTP speculative decoding)\n"
+        << "  --mtp-draft <N>         Max MTP draft tokens per step (1..5, default: 4)\n"
         << "  --ple-gguf <file.gguf>  Optional Qwen4 PLE sidecar GGUF (zero-VRAM mmap)\n"
         << "  --mmproj <file.gguf>    Optional Vision projector GGUF (mmproj-F16.gguf)\n"
         << "  --image <file.png/jpg>  Optional image file to analyze (requires --mmproj)\n"
@@ -61,6 +64,7 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string ple_gguf_path;
     std::string mmproj_path;
+    std::string mtp_path;
     std::string image_path;
     std::string system_prompt = "You are a concise, expert systems and C++ engineer.";
     std::string user_prompt = "Write a concise C++20 function to compute the 10th Fibonacci number and explain it in one sentence.";
@@ -68,6 +72,7 @@ int main(int argc, char** argv) {
     bool enable_thinking = true;
     bool debug_mode = false;
     bool enable_speculative = false;
+    std::size_t mtp_max_draft = 4;
     int max_tokens = 128;
     std::size_t max_seq = 4096;
     std::size_t prefill_chunk = 256;
@@ -93,6 +98,13 @@ int main(int argc, char** argv) {
             ple_gguf_path = next_val();
         } else if (arg == "--mmproj") {
             mmproj_path = next_val();
+        } else if (arg == "--mtp") {
+            mtp_path = next_val();
+            enable_speculative = true;
+        } else if (arg == "--mtp-draft") {
+            mtp_max_draft = std::clamp<std::size_t>(
+                static_cast<std::size_t>(std::atoll(next_val().c_str())),
+                1, iearc::Qwen35Model::kMaxVerifyTokens - 1);
         } else if (arg == "--image") {
             image_path = next_val();
         } else if (arg == "--prompt" || arg == "-p") {
@@ -152,22 +164,28 @@ int main(int argc, char** argv) {
         auto tokenizer = iearc::BpeTokenizer::from_q4arc(file);
         const auto pre_cfg = iearc::Qwen35Model::parse_config(file);
         const auto pre_state_cfg = pre_cfg.to_state_config(max_seq);
+        const std::size_t max_ckpt_draft = iearc::Qwen35Model::kMaxVerifyTokens - 1;
         const std::uint64_t cli_headroom =
             pre_state_cfg.estimate_state_bytes() +
-            (enable_speculative ? pre_state_cfg.estimate_spec_checkpoint_bytes(4) : 0ULL) +
+            (enable_speculative ? pre_state_cfg.estimate_spec_checkpoint_bytes(max_ckpt_draft) : 0ULL) +
             (mmproj_path.empty() ? 0ULL : (200ULL * 1024ULL * 1024ULL)) +
+            (mtp_path.empty() ? 0ULL : (320ULL * 1024ULL * 1024ULL)) +
             (450ULL * 1024ULL * 1024ULL);
         iearc::Qwen35Model model(ctx, file, prefill_chunk, weight_kind, &tracker, ple_gguf_path, cli_headroom);
         iearc::vision::QwenVisionEncoder vision_enc;
         if (!mmproj_path.empty()) {
             vision_enc = iearc::vision::QwenVisionEncoder::load_gguf(ctx, mmproj_path, &tracker);
         }
+        iearc::Gemma4MtpDrafter mtp_drafter;
+        if (!mtp_path.empty()) {
+            mtp_drafter = iearc::Gemma4MtpDrafter::load_gguf(ctx, mtp_path, &tracker);
+        }
 
         const auto state_cfg = model.config().to_state_config(max_seq);
         iearc::HybridSequenceState state(ctx, state_cfg, &tracker);
         std::unique_ptr<iearc::SpecCheckpointBuffer> spec_ckpt;
         if (enable_speculative) {
-            spec_ckpt = std::make_unique<iearc::SpecCheckpointBuffer>(ctx, state_cfg, 4, &tracker);
+            spec_ckpt = std::make_unique<iearc::SpecCheckpointBuffer>(ctx, state_cfg, max_ckpt_draft, &tracker);
         }
 
         bool has_vision = false;
@@ -301,6 +319,7 @@ int main(int argc, char** argv) {
 
         std::vector<std::int32_t> draft_toks;
         std::vector<std::int32_t> verify_batch;
+        std::size_t last_hidden_row = 0;
 
         while (static_cast<int>(generated.size()) < max_tokens &&
                !g_abort.load(std::memory_order_relaxed)) {
@@ -308,12 +327,18 @@ int main(int argc, char** argv) {
             if (state.seq_len() >= max_seq) break;
 
             if (enable_speculative && spec_ckpt) {
-                drafter.draft(recent, draft_toks);
-                const std::size_t max_allowed_draft = std::min<std::size_t>(
-                    draft_toks.size(),
-                    std::min<std::size_t>(
-                        static_cast<std::size_t>(max_tokens) - generated.size() - 1,
-                        (max_seq > state.seq_len() + 1) ? (max_seq - state.seq_len() - 1) : 0));
+                const std::size_t remaining_budget = std::min<std::size_t>(
+                    static_cast<std::size_t>(max_tokens) - generated.size() - 1,
+                    (max_seq > state.seq_len() + 1) ? (max_seq - state.seq_len() - 1) : 0);
+                if (mtp_drafter.is_loaded() && model.config().is_gemma4()) {
+                    const std::size_t k_draft = std::min(mtp_max_draft, remaining_budget);
+                    mtp_drafter.draft(
+                        model, state, next_tok, model.last_hidden_device(last_hidden_row),
+                        k_draft, draft_toks, tokenizer.eos_token_id(), tokenizer.eot_token_id());
+                } else {
+                    drafter.draft(recent, draft_toks);
+                }
+                const std::size_t max_allowed_draft = std::min(draft_toks.size(), remaining_budget);
 
                 if (max_allowed_draft > 0) {
                     draft_toks.resize(max_allowed_draft);
@@ -328,6 +353,23 @@ int main(int argc, char** argv) {
                     ++spec_stats.verify_steps;
                     spec_stats.drafted_tokens += max_allowed_draft;
 
+                    if (debug_mode && spec_stats.verify_steps <= 5) {
+                        std::cout << "\n[MTP-DBG step=" << spec_stats.verify_steps
+                                  << " seq=" << start_seq << " h_row=" << last_hidden_row
+                                  << " seed=" << next_tok << "('" << tokenizer.decode_token(next_tok, false) << "')]";
+                        std::cout << " draft=[";
+                        for (std::size_t i = 0; i < max_allowed_draft; ++i) {
+                            std::cout << (i ? "," : "") << draft_toks[i] << "('"
+                                      << tokenizer.decode_token(draft_toks[i], false) << "')";
+                        }
+                        std::cout << "] target=[";
+                        for (std::size_t i = 0; i < max_allowed_draft; ++i) {
+                            const std::int32_t t = model.sample_logits(sampler, &recent, i);
+                            std::cout << (i ? "," : "") << t << "('"
+                                      << tokenizer.decode_token(t, false) << "')";
+                        }
+                        std::cout << "]\n";
+                    }
                     std::size_t n_accepted = 0;
                     std::int32_t bonus_tok = -1;
                     for (std::size_t i = 0; i < max_allowed_draft; ++i) {
@@ -359,6 +401,7 @@ int main(int argc, char** argv) {
                             ctx.sync();
                         }
 
+                        last_hidden_row = n_accepted;
                         next_tok = bonus_tok;
                         if (!tokenizer.is_eos(next_tok) && static_cast<int>(generated.size()) < max_tokens) {
                             generated.push_back(next_tok);
@@ -372,6 +415,7 @@ int main(int argc, char** argv) {
             }
 
             (void)model.forward(&next_tok, 1, state);
+            last_hidden_row = 0;
             next_tok = model.sample_logits(sampler, &recent);
             if (tokenizer.is_eos(next_tok)) break;
 
@@ -410,7 +454,8 @@ int main(int argc, char** argv) {
                   << " | Shared=" << iearc::format_bytes(mem.shared_bytes)
                   << " | Peak=" << iearc::format_bytes(mem.peak_total_bytes) << "\n";
         if (enable_speculative) {
-            std::cout << "  Speculative N-Gram : verify_steps=" << spec_stats.verify_steps
+            std::cout << (mtp_drafter.is_loaded() ? "  Speculative MTP    : " : "  Speculative N-Gram : ")
+                      << "verify_steps=" << spec_stats.verify_steps
                       << " | accepted=" << spec_stats.accepted_tokens << "/" << spec_stats.drafted_tokens
                       << " (" << std::setprecision(1) << (spec_stats.acceptance_rate() * 100.0) << "%)"
                       << " | fallback_m1=" << spec_stats.fallback_m1_steps << "\n";

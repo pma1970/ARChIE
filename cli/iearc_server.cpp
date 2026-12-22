@@ -48,7 +48,9 @@ void print_usage() {
         << "  --models-dir <dir>      Directory scanned for automatic on-demand model hot-swap\n"
         << "  --no-auto-swap          Disable automatic model hot-swap when client changes 'model'\n"
         << "  --ple-gguf <file>       Optional Qwen4 PLE sidecar GGUF (zero-VRAM mmap)\n"
-        << "  --mmproj <file>         Optional Vision projector GGUF (mmproj-F16.gguf)\n";
+        << "  --mmproj <file>         Optional Vision projector GGUF (mmproj-F16.gguf)\n"
+        << "  --mtp <file>            Optional Gemma 4 MTP Assistant GGUF (auto-detected if present)\n"
+        << "  --mtp-draft <N>         Max MTP draft tokens per step (1..5, default: 4)\n";
 }
 
 }  // namespace
@@ -85,6 +87,12 @@ int main(int argc, char** argv) {
             ple_gguf_path = next_val();
         } else if (arg == "--mmproj") {
             mmproj_path = next_val();
+        } else if (arg == "--mtp") {
+            cfg.mtp_gguf_path = next_val();
+        } else if (arg == "--mtp-draft") {
+            cfg.mtp_max_draft = std::clamp<std::size_t>(
+                static_cast<std::size_t>(std::atoll(next_val().c_str())),
+                1, iearc::Qwen35Model::kMaxVerifyTokens - 1);
         } else if (arg == "--host") {
             cfg.host = next_val();
         } else if (arg == "--port" || arg == "-p") {

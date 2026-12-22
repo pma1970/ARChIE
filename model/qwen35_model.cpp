@@ -1011,6 +1011,8 @@ Qwen35Model::Qwen35Model(
     ffn_up_buf_ = UsmBuffer::allocate(ctx_, M * ffn_scratch_dim * sizeof(float), AllocKind::Device, tracker, "ffn_up");
     logits_buf_ = UsmBuffer::allocate(
         ctx_, kMaxVerifyTokens * cfg_.vocab_size * sizeof(float), AllocKind::Device, tracker, "logits");
+    last_hidden_buf_ = UsmBuffer::allocate(
+        ctx_, kMaxVerifyTokens * cfg_.hidden_size * sizeof(float), AllocKind::Device, tracker, "last_hidden");
 
     if (cfg_.is_moe()) {
         moe_router_logits_ = UsmBuffer::allocate(
@@ -2136,22 +2138,18 @@ void Qwen35Model::forward_chunk_gemma4(
     state.advance(M);
 
     // Final RMSNorm + tied LM Head + Logit Softcapping
+    // Always capture post-output_norm hidden state(s) into last_hidden_buf_ for Gemma 4 MTP Assistant!
     const auto t_lm0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
     if (compute_logits) {
         const std::size_t n_logit_rows = (all_token_logits && M > 1) ? M : 1;
+        float* last_h = last_hidden_buf_.as<float>();
         if (all_token_logits && M > 1) {
-            kernels::rmsnorm_f32(q, x, output_norm_.ptr<float>(), x_norm, M, H, cfg_.rms_eps);
-            linear_f32(q, x_norm, output_w_, logits_buf_.as<float>(), M, cfg_.vocab_size, H);
+            kernels::rmsnorm_f32(q, x, output_norm_.ptr<float>(), last_h, M, H, cfg_.rms_eps);
+            linear_f32(q, last_h, output_w_, logits_buf_.as<float>(), M, cfg_.vocab_size, H);
         } else {
             const float* x_last = x + (M - 1) * H;
-            if (is_q4_dtype(output_w_.dtype)) {
-                kernels::rmsnorm_gemv_q4_arc_f32(
-                    q, x_last, output_norm_.ptr<float>(), output_w_,
-                    logits_buf_.as<float>(), cfg_.vocab_size, H, cfg_.rms_eps, 0.0f);
-            } else {
-                kernels::rmsnorm_f32(q, x_last, output_norm_.ptr<float>(), x_norm, 1, H, cfg_.rms_eps);
-                linear_f32(q, x_norm, output_w_, logits_buf_.as<float>(), 1, cfg_.vocab_size, H);
-            }
+            kernels::rmsnorm_f32(q, x_last, output_norm_.ptr<float>(), last_h, 1, H, cfg_.rms_eps);
+            linear_f32(q, last_h, output_w_, logits_buf_.as<float>(), 1, cfg_.vocab_size, H);
         }
         if (cfg_.final_logit_softcapping > 0.0f) {
             kernels::softcap_tanh_f32(
@@ -2317,6 +2315,23 @@ const float* Qwen35Model::forward_multimodal(
         }
     }
     return logits_buf_.as<float>();
+}
+
+void Qwen35Model::embed_single_token_scaled(std::int32_t token_id, float scale, float* dst_dev) {
+    sycl::queue& q = ctx_.queue();
+    const std::size_t H = cfg_.hidden_size;
+    if (token_embd_mmap_) {
+        float* host_x = embd_host_buf_.as<float>();
+        embedding_lookup_mmap_cpu(&token_id, token_embd_, host_x, 1, H);
+        q.memcpy(dst_dev, host_x, H * sizeof(float));
+    } else {
+        auto* tok_ptr = tok_ids_buf_.as<std::int32_t>();
+        tok_ptr[0] = token_id;
+        embedding_lookup_f32(q, tok_ptr, token_embd_, dst_dev, 1, H);
+    }
+    if (scale != 1.0f) {
+        kernels::scale_f32(q, dst_dev, dst_dev, H, scale);
+    }
 }
 
 const float* Qwen35Model::forward_verify(

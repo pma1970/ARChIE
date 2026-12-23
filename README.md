@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/archie-logo.png" alt="ARChIE — Intel Arc Inference Engine" width="720" />
+</p>
+
 # ARChIE (`ARC` + `h` + `IE` — Intel Arc Inference Engine)
 
 **English** | **[Italiano](README.it.md)**

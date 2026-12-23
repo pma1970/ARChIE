@@ -795,6 +795,136 @@ RenderedChatPrompt render_gpt_oss_chat_prompt(
     return res;
 }
 
+// ===== GLM-4.7-Flash Native Chat/Tool Template (exact match with GGUF chat_template) =====
+
+RenderedChatPrompt render_glm4_chat_prompt(
+    const std::vector<json::Value>& msgs,
+    const json::Value* tools_v,
+    bool has_tools,
+    bool enable_thinking,
+    const std::string& first_sys,
+    std::size_t start_idx) {
+    RenderedChatPrompt res;
+    std::string& p = res.full_prompt;
+
+    p.append("[gMASK]<sop>");
+    if (has_tools) {
+        p.append("<|system|>\n# Tools\n\n"
+                 "You may call one or more functions to assist with the user query.\n\n"
+                 "You are provided with function signatures within <tools></tools> XML tags:\n"
+                 "<tools>");
+        for (const auto& tool : tools_v->as_array()) {
+            p.push_back('\n');
+            p.append(json::stringify(tool));
+        }
+        p.append("\n</tools>\n\n"
+                 "For each function call, output the function name and arguments within the following XML format:\n"
+                 "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
+                 "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>");
+    }
+    if (!first_sys.empty()) {
+        p.append("<|system|>");
+        p.append(first_sys);
+    }
+    res.system_prefix = p;
+
+    std::size_t last_user_idx = 0;
+    bool has_user = false;
+    for (std::size_t i = start_idx; i < msgs.size(); ++i) {
+        if (!msgs[i].is_object()) continue;
+        if (const auto* r = msgs[i].find("role"); r && r->is_string() && r->as_string() == "user") {
+            last_user_idx = i;
+            has_user = true;
+        }
+    }
+
+    for (std::size_t i = start_idx; i < msgs.size(); ++i) {
+        if (!msgs[i].is_object()) continue;
+        const auto* role_v = msgs[i].find("role");
+        if (!role_v || !role_v->is_string()) continue;
+        const std::string& role = role_v->as_string();
+        const std::string content = extract_content_text(msgs[i].find("content"));
+
+        if (role == "system" || role == "developer") {
+            p.append("<|system|>");
+            p.append(content);
+        } else if (role == "user") {
+            p.append("<|user|>");
+            p.append(content);
+        } else if (role == "assistant") {
+            p.append("<|assistant|>");
+            std::string reasoning;
+            if (const auto* rv = msgs[i].find("reasoning_content"); rv && rv->is_string()) {
+                reasoning = trim_copy(rv->as_string());
+            }
+            if (has_user && i > last_user_idx && !reasoning.empty()) {
+                p.append("<think>");
+                p.append(reasoning);
+                p.append("</think>");
+            } else {
+                p.append("</think>");
+            }
+            const std::string ctrim = trim_copy(content);
+            if (!ctrim.empty()) {
+                p.append(ctrim);
+            }
+            if (const auto* tcs = msgs[i].find("tool_calls"); tcs && tcs->is_array()) {
+                for (const auto& tc_val : tcs->as_array()) {
+                    const json::Value* fn = tc_val.find("function");
+                    const json::Value& tgt = (fn && fn->is_object()) ? *fn : tc_val;
+                    const auto* nv = tgt.find("name");
+                    if (!nv || !nv->is_string()) continue;
+                    p.append("<tool_call>");
+                    p.append(nv->as_string());
+                    if (const auto* av = tgt.find("arguments")) {
+                        json::Value parsed;
+                        const json::Value* obj = nullptr;
+                        if (av->is_object()) obj = av;
+                        else if (av->is_string() && !av->as_string().empty()) {
+                            try {
+                                parsed = json::parse(av->as_string());
+                                if (parsed.is_object()) obj = &parsed;
+                            } catch (...) {}
+                        }
+                        if (obj) {
+                            for (const auto& [k, v] : obj->as_object()) {
+                                p.append("<arg_key>");
+                                p.append(k);
+                                p.append("</arg_key><arg_value>");
+                                if (v.is_string()) p.append(v.as_string());
+                                else p.append(json::stringify(v));
+                                p.append("</arg_value>");
+                            }
+                        }
+                    }
+                    p.append("</tool_call>");
+                }
+            }
+        } else if (role == "tool") {
+            const bool prev_is_tool = (i > start_idx && msgs[i - 1].is_object() &&
+                                       msgs[i - 1].find("role") &&
+                                       msgs[i - 1].find("role")->as_string() == "tool");
+            if (!prev_is_tool) {
+                p.append("<|observation|>");
+            }
+            p.append("<tool_response>");
+            p.append(content);
+            p.append("</tool_response>");
+        }
+    }
+
+    res.conversation_prefix = p;
+    p.append("<|assistant|>");
+    if (enable_thinking) {
+        p.append("<think>");
+        res.starts_in_thinking = true;
+    } else {
+        p.append("</think>");
+        res.starts_in_thinking = false;
+    }
+    return res;
+}
+
 }  // namespace
 
 void append_qwen3_coder_tool_xml(std::string& p, const json::Value& tool) {
@@ -910,7 +1040,8 @@ RenderedChatPrompt render_qwen35_chat_prompt(
     bool is_gemma4,
     bool is_qwen3_coder,
     const std::string& default_reasoning_effort,
-    bool is_gpt_oss) {
+    bool is_gpt_oss,
+    bool is_glm4) {
     const auto* msgs_v = request_obj.find("messages");
     if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
         throw std::invalid_argument("Request JSON missing non-empty 'messages' array.");
@@ -1008,6 +1139,14 @@ RenderedChatPrompt render_qwen35_chat_prompt(
         first_sys = trim_copy(default_system_prompt);
     }
 
+    if (is_glm4) {
+        RenderedChatPrompt zres = render_glm4_chat_prompt(
+            msgs, tools_v, has_tools, enable_thinking, first_sys, start_idx);
+        zres.thinking_enabled = enable_thinking;
+        zres.thinking_budget_tokens = thinking_budget;
+        zres.resolved_effort = resolved_effort;
+        return zres;
+    }
     if (is_gpt_oss) {
         RenderedChatPrompt hres = render_gpt_oss_chat_prompt(
             msgs, tools_v, has_tools, enable_thinking, resolved_effort, first_sys, start_idx);

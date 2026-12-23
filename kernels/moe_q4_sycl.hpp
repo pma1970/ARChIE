@@ -29,7 +29,10 @@ sycl::event moe_router_topk_f32(
     float* router_logits_scratch = nullptr,
     const float* per_expert_scale = nullptr,   // optional [n_experts] Gemma4 down_exps.scale
     const float* router_bias = nullptr,        // optional [n_experts] GPT-OSS ffn_gate_inp.bias
-    bool softmax_after_topk = false);          // GPT-OSS: pick top-K on raw logits, then softmax over top-K
+    bool softmax_after_topk = false,           // GPT-OSS: pick top-K on raw logits, then softmax over top-K
+    bool use_sigmoid = false,                  // DeepSeek2/GLM-4.7: sigmoid(logits) instead of softmax
+    const float* exp_probs_bias = nullptr,     // DeepSeek2/GLM-4.7: bias added to probs for selection only
+    float weights_scale = 1.0f);               // DeepSeek2/GLM-4.7: final scalar multiplier (e.g. 1.8)
 
 // Fused MoE Expert Gate + Up + SwiGLU over 3D Q4_ARC expert tensors:
 //   W_gate_exps: [n_experts, moe_inter, hidden_size] (Q4_ARC_G32 or Q4_ARC_G128)

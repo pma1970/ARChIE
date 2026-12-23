@@ -401,6 +401,45 @@ bool QwenStreamParser::parse_tool_call_body(std::string_view body, ParsedToolCal
         return !out.name.empty();
     }
 
+    // Format 1.5: GLM-4.7 native XML format:
+    //   FUNC_NAME<arg_key>k1</arg_key><arg_value>v1</arg_value>...
+    const std::size_t ak_pos = trimmed.find("<arg_key>");
+    if (ak_pos != std::string_view::npos) {
+        out.name = std::string(trim(trimmed.substr(0, ak_pos)));
+        std::string args = "{";
+        bool first_param = true;
+        std::size_t cur = ak_pos;
+        while (cur < trimmed.size()) {
+            const std::size_t k_open = trimmed.find("<arg_key>", cur);
+            if (k_open == std::string_view::npos) break;
+            const std::size_t ks = k_open + std::string_view("<arg_key>").size();
+            const std::size_t ke = trimmed.find("</arg_key>", ks);
+            if (ke == std::string_view::npos) break;
+            const std::string_view pname = trim(trimmed.substr(ks, ke - ks));
+
+            const std::size_t v_open = trimmed.find("<arg_value>", ke + std::string_view("</arg_key>").size());
+            if (v_open == std::string_view::npos) break;
+            const std::size_t vs = v_open + std::string_view("<arg_value>").size();
+            const std::size_t ve = trimmed.find("</arg_value>", vs);
+            const std::string_view pval =
+                (ve != std::string_view::npos) ? trimmed.substr(vs, ve - vs) : trimmed.substr(vs);
+
+            std::string val_json;
+            try_format_param_value_as_json(pval, val_json);
+            if (!first_param) args.push_back(',');
+            first_param = false;
+            args.append(json::escape_string(pname));
+            args.push_back(':');
+            args.append(val_json);
+
+            if (ve == std::string_view::npos) break;
+            cur = ve + std::string_view("</arg_value>").size();
+        }
+        args.push_back('}');
+        out.arguments_json = std::move(args);
+        return !out.name.empty();
+    }
+
     // Format 2: Qwen JSON format: {"name": "...", "arguments": {...}}
     if (trimmed.front() == '{') {
         try {

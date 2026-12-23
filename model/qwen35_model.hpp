@@ -77,15 +77,28 @@ struct Qwen35Config {
     float yarn_beta_slow = 1.0f;
     float yarn_mscale = 1.0f;
 
+    // DeepSeek2 / GLM-4.7-Flash Multi-Head Latent Attention (MLA) + Sigmoid-Bias MoE
+    std::size_t q_lora_rank = 0;          // 768
+    std::size_t kv_lora_rank = 0;         // 512
+    std::size_t attn_head_dim_mla_k = 0;  // 256 (192 nope + 64 rope)
+    std::size_t attn_head_dim_mla_v = 0;  // 256
+    std::size_t leading_dense_layers = 0; // 1 (blk.0 is dense FFN)
+    std::size_t expert_gating_func = 0;   // 2 = SIGMOID, 1 = SOFTMAX
+    float expert_weights_scale = 1.0f;    // 1.8
+    bool expert_weights_norm = true;
+    std::size_t shared_expert_count = 0;  // 1
+
     bool is_moe() const noexcept { return expert_count > 0; }
+    bool layer_is_moe(std::size_t layer) const noexcept { return is_moe() && layer >= leading_dense_layers; }
     bool is_qwen4() const noexcept { return hc_mult > 1; }
     bool is_gemma4() const noexcept { return architecture == "gemma4"; }
     bool is_qwen3_moe() const noexcept { return architecture == "qwen3moe"; }
     bool is_gpt_oss() const noexcept { return architecture == "gpt-oss"; }
+    bool is_deepseek2() const noexcept { return architecture == "deepseek2"; }
     bool has_qsa() const noexcept { return qsa_kpool > 0 && qsa_idx_heads > 0 && qsa_idx_dim > 0 && qsa_top_k > 0; }
 
     bool is_full_attention_layer(std::size_t layer) const noexcept {
-        if (is_gemma4() || is_qwen3_moe() || is_gpt_oss()) return true;
+        if (is_gemma4() || is_qwen3_moe() || is_gpt_oss() || is_deepseek2()) return true;
         return ((layer + 1) % full_attention_interval) == 0;
     }
 
@@ -114,6 +127,12 @@ struct Qwen35Config {
         }
         if (is_qwen3_moe()) {
             sc.full_attention_interval = 1;
+        }
+        if (is_deepseek2()) {
+            sc.is_mla = true;
+            sc.full_attention_interval = 1;
+            sc.n_kv_heads = 1;
+            sc.attn_head_dim = kv_lora_rank + rope_dim;
         }
         if (is_gemma4() || is_gpt_oss()) {
             sc.is_gemma4 = true;  // Enables heterogeneous SWA ring-buffer + Global KV cache
@@ -316,6 +335,16 @@ private:
         TensorView ffn_gate_exps_bias;   // [n_experts, moe_inter] F32
         TensorView ffn_up_exps_bias;     // [n_experts, moe_inter] F32
         TensorView ffn_down_exps_bias;   // [n_experts, hidden] F32
+
+        // DeepSeek2 / GLM-4.7-Flash MLA & Sigmoid-Bias MoE weights
+        TensorView attn_q_a;             // [q_lora_rank, hidden]
+        TensorView attn_q_a_norm;        // [q_lora_rank] F32
+        TensorView attn_q_b;             // [n_q_heads * head_k_mla, q_lora_rank]
+        TensorView attn_kv_a_mqa;        // [kv_lora_rank + rope_dim, hidden]
+        TensorView attn_kv_a_norm;       // [kv_lora_rank] F32
+        TensorView attn_k_b;             // [n_q_heads, kv_lora_rank, nope_dim]
+        TensorView attn_v_b;             // [n_q_heads, head_v_mla, kv_lora_rank]
+        TensorView exp_probs_b;          // [n_experts] F32
     };
 
     void load_tensor(
@@ -342,6 +371,12 @@ private:
         bool compute_logits,
         bool all_token_logits);
     void forward_chunk_gpt_oss(
+        const std::int32_t* token_ids,
+        std::size_t n_tokens,
+        HybridSequenceState& state,
+        bool compute_logits,
+        bool all_token_logits);
+    void forward_chunk_deepseek2(
         const std::int32_t* token_ids,
         std::size_t n_tokens,
         HybridSequenceState& state,
@@ -439,8 +474,11 @@ private:
     UsmBuffer qsa_sel_blocks_buf_;  // Device [M, qsa_top_k / qsa_kpool] int32
     UsmBuffer qsa_sel_counts_buf_;  // Device [M] int32
 
-    // FlashDecoding Split-KV scratch (+ Gemma 4 residual buffer)
+    // FlashDecoding Split-KV scratch (+ Gemma 4 residual buffer + DeepSeek2 MLA buffers)
     UsmBuffer gemma_res_buf_;
+    UsmBuffer mla_q_a_buf_;
+    UsmBuffer mla_q_abs_buf_;
+    UsmBuffer mla_attn_lat_buf_;
     static constexpr std::size_t kFlashMaxSplits = 16;
     UsmBuffer flash_p_out_;
     UsmBuffer flash_p_m_;

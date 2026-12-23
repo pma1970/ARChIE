@@ -239,6 +239,9 @@ BpeTokenizer BpeTokenizer::from_json(std::string_view tokenizer_json) {
     if (auto it = tok.token_to_id_.find("<|call|>"); it != tok.token_to_id_.end()) {
         tok.call_token_id_ = it->second;
     }
+    if (auto it = tok.token_to_id_.find("<|observation|>"); it != tok.token_to_id_.end()) {
+        tok.observation_token_id_ = it->second;
+    }
     if (tok.is_gemma4_) {
         if (tok.eot_token_id_ < 0) {
             if (auto it = tok.token_to_id_.find("<turn|>"); it != tok.token_to_id_.end()) {
@@ -283,7 +286,8 @@ bool BpeTokenizer::is_eos(std::int32_t id) const noexcept {
            (im_end_token_id_ >= 0 && id == im_end_token_id_) ||
            (eot_token_id_ >= 0 && id == eot_token_id_) ||
            (tool_response_token_id_ >= 0 && id == tool_response_token_id_) ||
-           (call_token_id_ >= 0 && id == call_token_id_);
+           (call_token_id_ >= 0 && id == call_token_id_) ||
+           (observation_token_id_ >= 0 && id == observation_token_id_);
 }
 
 std::string BpeTokenizer::bytes_to_bpe_str(std::string_view raw_bytes) const {
@@ -682,6 +686,22 @@ std::string BpeTokenizer::format_gpt_oss_chat(
     if (eff == "off") {
         s.append("<|channel|>final<|message|>");
     }
+    return s;
+}
+
+std::string BpeTokenizer::format_glm4_chat(
+    std::string_view system_prompt,
+    std::string_view user_prompt,
+    bool enable_thinking) {
+    std::string s = "[gMASK]<sop>";
+    if (!system_prompt.empty()) {
+        s.append("<|system|>");
+        s.append(system_prompt);
+    }
+    s.append("<|user|>");
+    s.append(user_prompt);
+    s.append("<|assistant|>");
+    s.append(enable_thinking ? "<think>" : "</think>");
     return s;
 }
 

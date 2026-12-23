@@ -340,7 +340,10 @@ sycl::event moe_router_topk_f32(
     float* router_logits_scratch,
     const float* per_expert_scale,
     const float* router_bias,
-    bool softmax_after_topk) {
+    bool softmax_after_topk,
+    bool use_sigmoid,
+    const float* exp_probs_bias,
+    float weights_scale) {
     if (M == 0 || n_experts == 0 || top_k == 0) return sycl::event{};
     if (n_experts > 512) {
         throw std::invalid_argument("moe_router_topk_f32 supports n_experts <= 512.");
@@ -417,6 +420,7 @@ sycl::event moe_router_topk_f32(
         constexpr std::size_t kWgSize = 256;
         return q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> probs_slm(sycl::range<1>(n_experts), h);
+            sycl::local_accessor<float, 1> sel_slm(sycl::range<1>(n_experts), h);
             sycl::local_accessor<float, 1> topw_slm(sycl::range<1>(top_k), h);
             sycl::local_accessor<std::int32_t, 1> topi_slm(sycl::range<1>(top_k), h);
             h.parallel_for(
@@ -432,7 +436,13 @@ sycl::event moe_router_topk_f32(
                         probs_slm[e] = v;
                         local_max = sycl::fmax(local_max, v);
                     }
-                    if (!softmax_after_topk) {
+                    if (use_sigmoid) {
+                        for (std::size_t e = lid; e < n_experts; e += kWgSize) {
+                            const float p = 1.0f / (1.0f + sycl::exp(-probs_slm[e]));
+                            probs_slm[e] = p;
+                            sel_slm[e] = p + ((exp_probs_bias != nullptr) ? exp_probs_bias[e] : 0.0f);
+                        }
+                    } else if (!softmax_after_topk) {
                         const float max_l = sycl::reduce_over_group(item.get_group(), local_max, sycl::maximum<float>());
                         float local_sum = 0.0f;
                         for (std::size_t e = lid; e < n_experts; e += kWgSize) {
@@ -443,16 +453,22 @@ sycl::event moe_router_topk_f32(
                         const float sum_p = sycl::reduce_over_group(item.get_group(), local_sum, sycl::plus<float>());
                         const float inv_sum = 1.0f / sum_p;
                         for (std::size_t e = lid; e < n_experts; e += kWgSize) {
-                            probs_slm[e] *= inv_sum;
+                            const float p = probs_slm[e] * inv_sum;
+                            probs_slm[e] = p;
+                            sel_slm[e] = p + ((exp_probs_bias != nullptr) ? exp_probs_bias[e] : 0.0f);
+                        }
+                    } else {
+                        for (std::size_t e = lid; e < n_experts; e += kWgSize) {
+                            sel_slm[e] = probs_slm[e];
                         }
                     }
                     sycl::group_barrier(item.get_group());
 
-                    // Parallel O(top_k) argmax via sign-ordered uint64 group-reduce (supports negative raw logits!)
+                    // Parallel O(top_k) argmax via sign-ordered uint64 group-reduce (supports negative scores!)
                     for (std::size_t k = 0; k < top_k; ++k) {
                         std::uint64_t best_local = 0ULL;
                         for (std::size_t e = lid; e < n_experts; e += kWgSize) {
-                            const float p = probs_slm[e];
+                            const float p = sel_slm[e];
                             if (!(sycl::isinf(p) && p < 0.0f)) {
                                 const std::uint32_t bits = sycl::bit_cast<std::uint32_t>(p);
                                 const std::uint32_t ord =
@@ -467,10 +483,9 @@ sycl::event moe_router_topk_f32(
                             sycl::reduce_over_group(item.get_group(), best_local, sycl::maximum<std::uint64_t>());
                         const std::uint32_t best_e = 0xFFFFFFFFu - static_cast<std::uint32_t>(best_all & 0xFFFFFFFFu);
                         if (lid == 0) {
-                            const float best_v = probs_slm[best_e];
                             topi_slm[k] = static_cast<std::int32_t>(best_e);
-                            topw_slm[k] = best_v;
-                            probs_slm[best_e] = -std::numeric_limits<float>::infinity();
+                            topw_slm[k] = probs_slm[best_e];  // Always unbiased weight!
+                            sel_slm[best_e] = -std::numeric_limits<float>::infinity();
                         }
                         sycl::group_barrier(item.get_group());
                     }
@@ -487,8 +502,10 @@ sycl::event moe_router_topk_f32(
                         } else if (norm_topk_prob) {
                             float total_w = 0.0f;
                             for (std::size_t k = 0; k < top_k; ++k) total_w += topw_slm[k];
-                            if (total_w > 0.0f) w /= total_w;
+                            total_w = sycl::fmax(total_w, 6.103515625e-5f);
+                            w /= total_w;
                         }
+                        w *= weights_scale;
                         if (per_expert_scale != nullptr) {
                             w *= per_expert_scale[eid];
                         }
@@ -504,6 +521,7 @@ sycl::event moe_router_topk_f32(
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> x_slm(sycl::range<1>(hidden_size), h);
         sycl::local_accessor<float, 1> probs_slm(sycl::range<1>(n_experts), h);
+        sycl::local_accessor<float, 1> sel_slm(sycl::range<1>(n_experts), h);
 
         h.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(M * kWgSize), sycl::range<1>(kWgSize)),
@@ -535,7 +553,13 @@ sycl::event moe_router_topk_f32(
                     local_max = sycl::fmax(local_max, dot);
                 }
 
-                if (!softmax_after_topk) {
+                if (use_sigmoid) {
+                    for (std::size_t e = lid; e < n_experts; e += kWgSize) {
+                        const float p = 1.0f / (1.0f + sycl::exp(-probs_slm[e]));
+                        probs_slm[e] = p;
+                        sel_slm[e] = p + ((exp_probs_bias != nullptr) ? exp_probs_bias[e] : 0.0f);
+                    }
+                } else if (!softmax_after_topk) {
                     const float max_l = sycl::reduce_over_group(item.get_group(), local_max, sycl::maximum<float>());
                     float local_sum = 0.0f;
                     for (std::size_t e = lid; e < n_experts; e += kWgSize) {
@@ -546,7 +570,13 @@ sycl::event moe_router_topk_f32(
                     const float sum_p = sycl::reduce_over_group(item.get_group(), local_sum, sycl::plus<float>());
                     const float inv_sum = 1.0f / sum_p;
                     for (std::size_t e = lid; e < n_experts; e += kWgSize) {
-                        probs_slm[e] *= inv_sum;
+                        const float p = probs_slm[e] * inv_sum;
+                        probs_slm[e] = p;
+                        sel_slm[e] = p + ((exp_probs_bias != nullptr) ? exp_probs_bias[e] : 0.0f);
+                    }
+                } else {
+                    for (std::size_t e = lid; e < n_experts; e += kWgSize) {
+                        sel_slm[e] = probs_slm[e];
                     }
                 }
                 sycl::group_barrier(item.get_group());
@@ -558,16 +588,16 @@ sycl::event moe_router_topk_f32(
                         std::size_t best_e = 0;
                         float best_v = -std::numeric_limits<float>::infinity();
                         for (std::size_t e = 0; e < n_experts; ++e) {
-                            const float v = probs_slm[e];
+                            const float v = sel_slm[e];
                             if (v > best_v) {
                                 best_v = v;
                                 best_e = e;
                             }
                         }
                         topk_ids[m * top_k + k] = static_cast<std::int32_t>(best_e);
-                        topk_weights[m * top_k + k] = best_v;
-                        w_sum += best_v;
-                        probs_slm[best_e] = -std::numeric_limits<float>::infinity();
+                        topk_weights[m * top_k + k] = probs_slm[best_e];
+                        w_sum += probs_slm[best_e];
+                        sel_slm[best_e] = -std::numeric_limits<float>::infinity();
                     }
                     if (softmax_after_topk) {
                         float max_t = -std::numeric_limits<float>::infinity();
@@ -579,11 +609,14 @@ sycl::event moe_router_topk_f32(
                         }
                         const float inv_e = 1.0f / sum_e;
                         for (std::size_t k = 0; k < top_k; ++k) topk_weights[m * top_k + k] *= inv_e;
-                    } else if (norm_topk_prob && w_sum > 0.0f) {
-                        const float inv_w = 1.0f / w_sum;
+                    } else if (norm_topk_prob) {
+                        const float inv_w = 1.0f / sycl::fmax(w_sum, 6.103515625e-5f);
                         for (std::size_t k = 0; k < top_k; ++k) {
                             topk_weights[m * top_k + k] *= inv_w;
                         }
+                    }
+                    if (weights_scale != 1.0f) {
+                        for (std::size_t k = 0; k < top_k; ++k) topk_weights[m * top_k + k] *= weights_scale;
                     }
                     if (per_expert_scale != nullptr) {
                         for (std::size_t k = 0; k < top_k; ++k) {

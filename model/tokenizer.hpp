@@ -42,6 +42,12 @@ public:
         std::string_view user_prompt,
         std::string_view reasoning_effort = "medium");
 
+    // Formats a GLM-4.7-Flash prompt (exact match with GLM-4.7-Flash chat_template).
+    static std::string format_glm4_chat(
+        std::string_view system_prompt,
+        std::string_view user_prompt,
+        bool enable_thinking = true);
+
     std::size_t vocab_size() const noexcept { return id_to_token_.size(); }
     std::int32_t bos_token_id() const noexcept { return bos_token_id_; }
     std::int32_t eos_token_id() const noexcept { return eos_token_id_; }
@@ -74,6 +80,7 @@ private:
     std::int32_t eot_token_id_ = -1;
     std::int32_t tool_response_token_id_ = -1;
     std::int32_t call_token_id_ = -1;
+    std::int32_t observation_token_id_ = -1;
     std::int32_t pad_token_id_ = 248044;
     std::int32_t im_end_token_id_ = -1;
     std::int32_t byte_token_ids_[256];

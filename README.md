@@ -4,7 +4,7 @@
 
 **ARChIE** (*Intel **ARC** **I**nference **E**ngine*) is a minimal, modular, high-performance **C++20 / SYCL (Intel oneAPI)** LLM inference engine and local OpenAI-compatible HTTP/SSE server built from scratch for **Intel Arc Xe2 / Panther Lake integrated GPUs** with unified memory.
 
-Designed to run modern MoE and hybrid models (**Qwen 4 `qwen4exp`**, **Gemma 4 `gemma4`**, **GPT-OSS `gpt-oss`**, **Qwen3-Coder `qwen3moe`**, and **Qwen 3.5**) at peak LPDDR5X efficiency for local coding agents (**OpenCode** & **Pi Coding Agent**).
+Designed to run modern MoE and hybrid models (**Qwen 4 `qwen4exp`**, **Gemma 4 `gemma4`**, **GLM-4.7-Flash `deepseek2` MLA**, **GPT-OSS `gpt-oss`**, **Qwen3-Coder `qwen3moe`**, and **Qwen 3.5**) at peak LPDDR5X efficiency for local coding agents (**OpenCode** & **Pi Coding Agent**).
 
 ---
 
@@ -13,8 +13,8 @@ Designed to run modern MoE and hybrid models (**Qwen 4 `qwen4exp`**, **Gemma 4 `
 - **Native Intel Arc SYCL Kernels (Level Zero Immediate Command Lists + AOT `ptl-h`)**
   - Hardware **XMX / DPAS (`joint_matrix` 8×16×16)** prefill GEMM and **Expert-Grouped MoE Prefill & Speculative Verify (`M >= 4`)** (`Q4_ARC_G32`, `Q4_ARC_G128`, `Q8_ARC_G32`) — up to **3.34× faster TTFT**.
   - Coalesced **SIMD16** decode GEMV (`Q4_ARC` + vectorized multi-row `Q8_ARC_G32`) + GPU **128-bin Histogram Top-K / Argmax Sampler** (`< 0.15 ms/tok`, zero CPU vocab scan).
-  - Fused SLM kernels: `RMSNorm + QKV`, `RMSNorm + Dual Gate/Up + SwiGLU/GeGLU`, fused Qwen 4 `mHC` (`Down+Split+SiLU` & `Up+PreGate+Mean`), `Per-Head RMSNorm + Partial NeoX / 3D IMRoPE + FP16 KV Cache Write`, **Head-Sharing Split-KV FlashDecoding** (`M = 1`), and fused **Gated DeltaNet** (`128×128` recurrent state in Xe2 GRF registers).
-  - Every GPU kernel is numerically verified against an FP32 CPU reference via **CTest (`12/12` test suites)**.
+  - Fused SLM kernels: `RMSNorm + QKV`, `RMSNorm + Dual Gate/Up + SwiGLU/GeGLU`, fused Qwen 4 `mHC` (`Down+Split+SiLU` & `Up+PreGate+Mean`), `Per-Head RMSNorm + Partial NeoX / 3D IMRoPE + FP16 KV Cache Write`, **Multi-Head Latent Attention (MLA)** (`Q` absorption, interleaved `NORM` RoPE, single-buffer latent KV cache, MQA Split-KV FlashDecode & `V` expansion), **Head-Sharing Split-KV FlashDecoding** (`M = 1`), and fused **Gated DeltaNet** (`128×128` recurrent state in Xe2 GRF registers).
+  - Every GPU kernel is numerically verified against an FP32 CPU reference via **CTest (`13/13` test suites)**.
 - **Strata-Style Dynamic GPU Expert Cache (`model/gpu_expert_cache.hpp`)**
   - O(1) LRU expert pool in USM Device VRAM + pinned `USM Host` staging + 4-thread parallel copy + single-launch `uint4` GPU scatter-upload kernel.
   - Runs **`18.78 GiB` Qwen 4 35B-A3B** cleanly inside Windows WDDM's **`16.39 GiB`** GPU cap with **0% CPU compute** and **95–100%** steady-state LRU hit rate.
@@ -29,6 +29,7 @@ Designed to run modern MoE and hybrid models (**Qwen 4 `qwen4exp`**, **Gemma 4 `
 - **Supported Architectures**
   - **Gemma 4 (`gemma4`)**: lossless `Q4_0 → Q4_ARC_G32` (`13.27 GiB`, 100% GPU), 25 SWA (`W=1024`) + 5 Global (`512d`, shared `V=K`, proportional RoPE), dual parallel GeGLU + `128×8` MoE, native SPM-BPE & DSL tool-calling parser.
   - **GPT-OSS (`gpt-oss`)**: native `MXFP4` / `Q5_0` GGUF packer → `Q4_ARC_G32` + `Q8_ARC_G32` (`11.25 GiB` VRAM, 100% GPU-resident with >4.3 GiB free at 32K context!), 24 alternating SWA (`W=128`) / Global layers with learned per-head **Attention Sinks**, **YaRN RoPE** (`factor=32, mscale=1.3466`), biased `32×4` Top-4→Softmax MoE with clamped OpenAI SwiGLU, and full **Harmony** chat/tool template & streaming parser (`analysis` / `commentary` / `final`).
+  - **GLM-4.7-Flash (`deepseek2`)**: 47-layer **Multi-Head Latent Attention (MLA)** (`q_lora_rank=768, kv_lora_rank=512`, interleaved `NORM` RoPE, single-buffer FP16 KV cache using only `846 MiB` @ 16K / `1.65 GiB` @ 32K), 1 leading dense FFN + 46 Sigmoid-bias (`exp_probs_b`, `scale=1.8`) `64×4` MoE layers + Shared Expert with automatic Strata `GpuExpertCache` LRU (`0%` CPU compute), and native GLM-4.7 `<think>` / `<arg_key>` XML tool parser.
   - **Qwen 4 (`qwen4exp`)**: 4-stream `mHC`, zero-VRAM Win32 `mmap` **PLE / Engram** (`10.7 GiB` `IQ4_NL`), **QSA Sparse Attention** (`top_k=2048, kpool=4`), `256×8` MoE + Shared Expert, multimodal **Vision** (`mmproj-F16.gguf` streaming ViT + 3D M-RoPE).
   - **Qwen3-Coder (`qwen3moe`)**: 48 Full-GQA layers + `128×8` SwiGLU MoE, XML `<tools>` / `<tool_call>` parser.
   - **Qwen 3.5 (`qwen35` / `qwen35moe`)**: dense & MoE hybrid DeltaNet + GQA.
@@ -47,6 +48,7 @@ Designed to run modern MoE and hybrid models (**Qwen 4 `qwen4exp`**, **Gemma 4 `
 | **`Qwen4-35B-A3B`** (`18.78 GiB` + PLE) | `q4_g128_hq` + GPU Expert Cache + MTP `blk.40` | **197.5 tok/s** (`1.84×`) | 14.38 – 16.77 tok/s | **19.94 – 21.63 tok/s** (`+50.4%`) | **66.17 GB/s** |
 | **`Qwen3-Coder-30B-A3B`** | `q4_g128_hq` (100% GPU) | **232.2 tok/s** (`3.01×`) | **~26 tok/s** | N-Gram Speculative | ~60 GB/s |
 | **`GPT-OSS-20B`** (`11.25 GiB` VRAM) | `q4_g128_hq` (`Q4_ARC_G32` MoE, 100% GPU) | **200.0 tok/s** | **22.58 tok/s** | N-Gram Speculative | **60.35 GB/s** |
+| **`GLM-4.7-Flash`** (`15.78 GiB` MLA) | `q4_g128_hq` + Single-Buf MLA KV + GPU Expert Cache | 67.9 tok/s | **17.00 – 17.92 tok/s** | N-Gram Speculative | **51.48 GB/s** |
 | **`Qwen3.5-35B-A3B`** | `Q4_ARC_G128` | 180.4 tok/s | **36.95 tok/s** | **44.15 tok/s** (N-Gram) | ~88 GB/s |
 | **`Qwen3.5-9B`** | `Q4_ARC_G32` | — | **31.49 tok/s** | — | ~165 GB/s* |
 
@@ -56,14 +58,14 @@ Designed to run modern MoE and hybrid models (**Qwen 4 `qwen4exp`**, **Gemma 4 `
 
 ```text
 core/        DeviceContext (Level Zero Immediate CL), USM allocator, MemoryTracker, TensorView (Q4/Q8/FP16/F32)
-kernels/     SYCL GPU kernels (XMX/DPAS GEMM & Grouped MoE, SIMD16 GEMV, GQA/QSA FlashDecoding, DeltaNet, mHC/PLE, GPU Top-K Sampler)
+kernels/     SYCL GPU kernels (XMX/DPAS GEMM & Grouped MoE, SIMD16 GEMV, GQA/QSA/MLA FlashDecoding, DeltaNet, mHC/PLE, GPU Top-K Sampler)
 model/       .q4arc mmap loader, GpuExpertCache LRU, Gemma4MtpDrafter, Qwen4MtpDrafter, PLE sidecar, BPE/SPM tokenizer
 vision/      mmproj-F16.gguf streaming ViT encoder (Windows WIC decoder, 2D Vision RoPE, qwen3vl_merger)
 runtime/     HybridSequenceState, Dual-Slot PrefixStateCache (VRAM + Host), SpecCheckpointBuffer, N-Gram drafter, Sampler
-server/      WinSock HTTP/SSE OpenAI server, ChatML/Gemma4/Harmony templates, incremental stream parser, ARChIE Live TUI
+server/      WinSock HTTP/SSE OpenAI server, ChatML/Gemma4/Harmony/GLM-4.7 templates, incremental stream parser, ARChIE Live TUI
 cli/         iearc_cli (benchmark/CLI + --mtp + --image), iearc_server (ARChIE OpenAI API server), sycl_device_check
 tools/       Offline GGUF -> .q4arc / .q4mtp packer (gguf_to_q4arc.py, iq_tables.py)
-tests/       12 CTest GPU-vs-CPU FP32 numerical & runtime verification suites
+tests/       13 CTest GPU-vs-CPU FP32 numerical & runtime verification suites
 scripts/     Interactive ARChIE launcher (start_archie.bat) + 1-click Windows launchers
 ```
 
@@ -78,7 +80,7 @@ scripts/     Interactive ARChIE launcher (start_archie.bat) + 1-click Windows la
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
 call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
 
-:: 1. Release Build + CTest (12/12 suites)
+:: 1. Release Build + CTest (13/13 suites)
 cmake --preset windows-sycl-release
 cmake --build --preset windows-sycl-release
 ctest --test-dir build\windows-sycl-release --output-on-failure
@@ -127,6 +129,13 @@ uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
 uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
   --input path\to\gpt-oss-20b-UD-Q4_K_XL.gguf ^
   --output models\gpt-oss-20b.q4arc --mode q4_g128_hq
+```
+
+### GLM-4.7-Flash (`UD-Q4_K_XL` — DeepSeek2 MLA + Sigmoid MoE)
+```bat
+uv run --with numpy python tools\packer\gguf_to_q4arc.py ^
+  --input path\to\GLM-4.7-Flash-UD-Q4_K_XL.gguf ^
+  --output models\glm-4.7-flash.q4arc --mode q4_g128_hq
 ```
 
 ---

@@ -35,6 +35,7 @@ add_library(iearc_kernels STATIC
     kernels/gemv_q4_sycl.cpp
     kernels/gemm_q4_sycl.cpp
     kernels/attention_sycl.cpp
+    kernels/mla_sycl.cpp
     kernels/deltanet_sycl.cpp
     kernels/moe_q4_sycl.cpp
     kernels/qwen4_sycl.cpp
@@ -204,4 +205,10 @@ if(IEARC_BUILD_TESTS)
     )
     target_link_libraries(test_gpt_oss_kernels PRIVATE iearc_server_lib)
     add_test(NAME test_gpt_oss_kernels COMMAND test_gpt_oss_kernels)
+
+    add_executable(test_glm4_mla_kernels
+        tests/test_glm4_mla_kernels.cpp
+    )
+    target_link_libraries(test_glm4_mla_kernels PRIVATE iearc_server_lib)
+    add_test(NAME test_glm4_mla_kernels COMMAND test_glm4_mla_kernels)
 endif()

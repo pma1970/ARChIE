@@ -72,6 +72,9 @@ for %%F in ("%MODELS_DIR%\*.q4arc") do (
     set "IS_OSS=0"
     echo %%~nF | findstr /I "gpt-oss" >nul && set "IS_OSS=1"
 
+    set "IS_GLM4=0"
+    echo %%~nF | findstr /I "glm-4" >nul && set "IS_GLM4=1"
+
     set "TAG="
     if "!IS_Q4!"=="1" (
         set "DEF_S=32768"
@@ -85,6 +88,9 @@ for %%F in ("%MODELS_DIR%\*.q4arc") do (
     ) else if "!IS_OSS!"=="1" (
         set "DEF_S=32768"
         set "TAG= +Harmony +SWA +YaRN"
+    ) else if "!IS_GLM4!"=="1" (
+        set "DEF_S=32768"
+        set "TAG= +MLA +MoE64x4"
     ) else if "!IS_Q3C!"=="1" (
         set "DEF_S=32768"
         set "TAG= +Coder-MoE"

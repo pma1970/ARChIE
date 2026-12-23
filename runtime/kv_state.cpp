@@ -35,9 +35,13 @@ HybridSequenceState::HybridSequenceState(
             const std::size_t layer_kv = cfg_.layer_is_swa(l) ? swa_kv_bytes : kv_layer_bytes_;
             k_caches_.push_back(UsmBuffer::allocate(
                 ctx, layer_kv, AllocKind::Device, tracker, "k_cache_" + std::to_string(l)));
-            v_caches_.push_back(UsmBuffer::allocate(
-                ctx, layer_kv, AllocKind::Device, tracker, "v_cache_" + std::to_string(l)));
-            total_kv_bytes += 2ULL * layer_kv;
+            if (!cfg_.is_mla) {
+                v_caches_.push_back(UsmBuffer::allocate(
+                    ctx, layer_kv, AllocKind::Device, tracker, "v_cache_" + std::to_string(l)));
+                total_kv_bytes += 2ULL * layer_kv;
+            } else {
+                total_kv_bytes += layer_kv;
+            }
             if (has_qsa) {
                 qsa_k_raw_caches_.push_back(UsmBuffer::allocate(
                     ctx, qsa_raw_bytes, AllocKind::Device, tracker, "qsa_k_raw_" + std::to_string(l)));
@@ -97,7 +101,9 @@ sycl::half* HybridSequenceState::k_cache(std::size_t layer) noexcept {
 
 sycl::half* HybridSequenceState::v_cache(std::size_t layer) noexcept {
     const int idx = attn_layer_map_[layer];
-    return (idx >= 0) ? v_caches_[static_cast<std::size_t>(idx)].as<sycl::half>() : nullptr;
+    return (idx >= 0 && static_cast<std::size_t>(idx) < v_caches_.size())
+        ? v_caches_[static_cast<std::size_t>(idx)].as<sycl::half>()
+        : nullptr;
 }
 
 sycl::half* HybridSequenceState::qsa_k_raw_cache(std::size_t layer) noexcept {
@@ -143,7 +149,9 @@ void HybridSequenceState::copy_from(
             : kv_copy_bytes;
         if (bytes > 0) {
             q.memcpy(k_caches_[i].data(), src.k_caches_[i].data(), bytes);
-            q.memcpy(v_caches_[i].data(), src.v_caches_[i].data(), bytes);
+            if (i < v_caches_.size() && i < src.v_caches_.size()) {
+                q.memcpy(v_caches_[i].data(), src.v_caches_[i].data(), bytes);
+            }
         }
     }
     if (!qsa_k_raw_caches_.empty() && !src.qsa_k_raw_caches_.empty() && prefix_len > 0) {
@@ -190,10 +198,12 @@ void HybridSequenceState::export_to_host(
                        prefix_len * cfg_.n_kv_heads_swa * cfg_.attn_head_dim_swa * sizeof(sycl::half))
             : kv_copy_bytes;
         out.k_bytes[i].resize(bytes);
-        out.v_bytes[i].resize(bytes);
+        if (i < v_caches_.size()) out.v_bytes[i].resize(bytes);
         if (bytes > 0) {
             q.memcpy(out.k_bytes[i].data(), k_caches_[i].data(), bytes);
-            q.memcpy(out.v_bytes[i].data(), v_caches_[i].data(), bytes);
+            if (i < v_caches_.size()) {
+                q.memcpy(out.v_bytes[i].data(), v_caches_[i].data(), bytes);
+            }
         }
     }
     out.qsa_raw_bytes.resize(qsa_k_raw_caches_.size());
@@ -239,7 +249,9 @@ void HybridSequenceState::import_from_host(sycl::queue& q, const HostSnapshot& s
     for (std::size_t i = 0; i < k_caches_.size() && i < src.k_bytes.size(); ++i) {
         if (!src.k_bytes[i].empty()) {
             q.memcpy(k_caches_[i].data(), src.k_bytes[i].data(), src.k_bytes[i].size());
-            q.memcpy(v_caches_[i].data(), src.v_bytes[i].data(), src.v_bytes[i].size());
+            if (i < v_caches_.size() && i < src.v_bytes.size() && !src.v_bytes[i].empty()) {
+                q.memcpy(v_caches_[i].data(), src.v_bytes[i].data(), src.v_bytes[i].size());
+            }
         }
     }
     for (std::size_t i = 0; i < qsa_k_raw_caches_.size() && i < src.qsa_raw_bytes.size(); ++i) {

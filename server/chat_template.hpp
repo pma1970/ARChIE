@@ -28,6 +28,7 @@ RenderedChatPrompt render_qwen35_chat_prompt(
     bool is_gemma4 = false,
     bool is_qwen3_coder = false,
     const std::string& default_reasoning_effort = "medium",
-    bool is_gpt_oss = false);
+    bool is_gpt_oss = false,
+    bool is_glm4 = false);
 
 }  // namespace iearc::server

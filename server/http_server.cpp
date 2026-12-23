@@ -813,7 +813,7 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                     jreq, cfg_.default_enable_thinking, model_->config().is_qwen4(),
                     cfg_.default_system_prompt, model_->config().is_gemma4(),
                     model_->config().is_qwen3_moe(), cfg_.default_reasoning_effort,
-                    model_->config().is_gpt_oss());
+                    model_->config().is_gpt_oss(), model_->config().is_deepseek2());
                 std::vector<std::int32_t> prompt_tokens =
                     tokenizer_->encode(rendered.full_prompt, /*parse_special=*/true);
 

@@ -4,6 +4,7 @@
 #include "kernels/deltanet_sycl.hpp"
 #include "kernels/gemm_q4_sycl.hpp"
 #include "kernels/gemv_q4_sycl.hpp"
+#include "kernels/mla_sycl.hpp"
 #include "kernels/moe_q4_sycl.hpp"
 #include "kernels/ops_sycl.hpp"
 #include "kernels/qwen4_sycl.hpp"
@@ -548,16 +549,28 @@ Qwen35Config Qwen35Model::parse_config(const Q4ArcFile& file) {
     c.rope_dim = get_u("rope.dimension_count", (c.is_qwen3_moe() || c.is_gpt_oss()) ? c.attn_head_dim : 64);
     c.rope_freq_base = get_f("rope.freq_base", 10000000.0f);
     c.rms_eps = get_f("attention.layer_norm_rms_epsilon", 1e-6f);
-    c.full_attention_interval = (c.is_qwen3_moe() || c.is_gpt_oss()) ? 1 : get_u("full_attention_interval", 4);
+    c.full_attention_interval = (c.is_qwen3_moe() || c.is_gpt_oss() || c.is_deepseek2()) ? 1 : get_u("full_attention_interval", 4);
 
-    if (c.is_gemma4() || c.is_qwen3_moe() || c.is_gpt_oss()) {
+    if (c.is_gemma4() || c.is_qwen3_moe() || c.is_gpt_oss() || c.is_deepseek2()) {
         c.ssm_conv_kernel = 0;
         c.ssm_state_size = 0;
         c.ssm_group_count = 0;
         c.ssm_time_step_rank = 0;
         c.ssm_inner_size = 0;
     }
-    if (c.is_gpt_oss()) {
+    if (c.is_deepseek2()) {
+        c.q_lora_rank = get_u("attention.q_lora_rank", 768);
+        c.kv_lora_rank = get_u("attention.kv_lora_rank", 512);
+        c.attn_head_dim_mla_k = get_u("attention.key_length_mla", 256);
+        c.attn_head_dim_mla_v = get_u("attention.value_length_mla", 256);
+        c.leading_dense_layers = get_u("leading_dense_block_count", 1);
+        c.expert_gating_func = get_u("expert_gating_func", 2);
+        c.expert_weights_scale = get_f("expert_weights_scale", 1.0f);
+        c.shared_expert_count = get_u("expert_shared_count", 1);
+        if (const auto* ewn = meta.find(pfx + ".expert_weights_norm"); ewn && ewn->is_bool()) {
+            c.expert_weights_norm = ewn->as_bool();
+        }
+    } else if (c.is_gpt_oss()) {
         c.sliding_window = get_u("attention.sliding_window", 128);
         c.attn_head_dim_swa = c.attn_head_dim;
         c.n_kv_heads_swa = c.n_kv_heads;
@@ -780,6 +793,36 @@ Qwen35Model::Qwen35Model(
         lw.is_full_attn = cfg_.is_full_attention_layer(l);
         const std::string p = "blk." + std::to_string(l) + ".";
 
+        if (cfg_.is_deepseek2()) {
+            load_tensor(file, p + "attn_norm.weight", lw.attn_norm, weight_alloc_kind, tracker);
+            load_tensor(file, p + "ffn_norm.weight", lw.post_attn_norm, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_q_a.weight", lw.attn_q_a, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_q_a_norm.weight", lw.attn_q_a_norm, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_q_b.weight", lw.attn_q_b, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_kv_a_mqa.weight", lw.attn_kv_a_mqa, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_kv_a_norm.weight", lw.attn_kv_a_norm, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_k_b.weight", lw.attn_k_b, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_v_b.weight", lw.attn_v_b, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_output.weight", lw.attn_output, weight_alloc_kind, tracker);
+
+            if (!cfg_.layer_is_moe(l)) {
+                load_tensor(file, p + "ffn_gate.weight", lw.ffn_gate, weight_alloc_kind, tracker);
+                load_tensor(file, p + "ffn_up.weight", lw.ffn_up, weight_alloc_kind, tracker);
+                load_tensor(file, p + "ffn_down.weight", lw.ffn_down, weight_alloc_kind, tracker);
+            } else {
+                load_tensor(file, p + "ffn_gate_inp.weight", lw.ffn_gate_inp, weight_alloc_kind, tracker);
+                if (file.has_tensor(p + "exp_probs_b.bias")) {
+                    load_tensor(file, p + "exp_probs_b.bias", lw.exp_probs_b, weight_alloc_kind, tracker);
+                }
+                if (file.has_tensor(p + "ffn_gate_shexp.weight")) {
+                    load_tensor(file, p + "ffn_gate_shexp.weight", lw.ffn_gate_shexp, weight_alloc_kind, tracker);
+                    load_tensor(file, p + "ffn_up_shexp.weight", lw.ffn_up_shexp, weight_alloc_kind, tracker);
+                    load_tensor(file, p + "ffn_down_shexp.weight", lw.ffn_down_shexp, weight_alloc_kind, tracker);
+                }
+            }
+            continue;
+        }
+
         if (cfg_.is_gpt_oss()) {
             lw.is_swa = cfg_.layer_is_swa(l);
             load_tensor(file, p + "attn_norm.weight", lw.attn_norm, weight_alloc_kind, tracker);
@@ -917,8 +960,10 @@ Qwen35Model::Qwen35Model(
     if (cfg_.is_moe()) {
         std::uint64_t total_all_moe_bytes = 0;
         DType common_moe_dtype = DType::F32;
+        bool have_moe_dtype = false;
         bool homogeneous_q4_moe = true;
         for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
+            if (!cfg_.layer_is_moe(l)) continue;
             const std::string p = "blk." + std::to_string(l) + ".";
             const auto& mg = file.mmap_tensor(p + "ffn_gate_exps.weight");
             const auto& mu = file.mmap_tensor(p + "ffn_up_exps.weight");
@@ -926,8 +971,9 @@ Qwen35Model::Qwen35Model(
             total_all_moe_bytes += mg.byte_size + mu.byte_size + md.byte_size;
             if (!is_q4_dtype(mg.dtype) || mg.dtype != mu.dtype || mg.dtype != md.dtype) {
                 homogeneous_q4_moe = false;
-            } else if (l == 0) {
+            } else if (!have_moe_dtype) {
                 common_moe_dtype = mg.dtype;
+                have_moe_dtype = true;
             } else if (mg.dtype != common_moe_dtype) {
                 homogeneous_q4_moe = false;
             }
@@ -980,6 +1026,7 @@ Qwen35Model::Qwen35Model(
         }
 
         for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
+            if (!cfg_.layer_is_moe(l)) continue;
             LayerWeights& lw = layers_[l];
             const std::string p = "blk." + std::to_string(l) + ".";
             const auto& mg = file.mmap_tensor(p + "ffn_gate_exps.weight");
@@ -1038,20 +1085,25 @@ Qwen35Model::Qwen35Model(
 
     // Pre-allocate reusable activation scratch buffers (zero heap alloc during inference!)
     const std::size_t M = max_prefill_chunk_;
-    const std::size_t max_head_dim = std::max(cfg_.attn_head_dim, cfg_.attn_head_dim_swa);
-    const std::size_t q_gate_dim = (cfg_.is_gemma4() || cfg_.is_qwen3_moe() || cfg_.is_gpt_oss())
-        ? (cfg_.n_q_heads * max_head_dim)
-        : (cfg_.n_q_heads * 2 * cfg_.attn_head_dim);
-    const std::size_t kv_dim = std::max(
-        cfg_.n_kv_heads * cfg_.attn_head_dim,
-        cfg_.n_kv_heads_swa * cfg_.attn_head_dim_swa);
-    const std::size_t ssm_qkv_dim = (cfg_.is_gemma4() || cfg_.is_qwen3_moe() || cfg_.is_gpt_oss())
+    const std::size_t max_head_dim = cfg_.is_deepseek2()
+        ? std::max({cfg_.attn_head_dim, cfg_.attn_head_dim_mla_k, cfg_.attn_head_dim_mla_v, cfg_.kv_lora_rank})
+        : std::max(cfg_.attn_head_dim, cfg_.attn_head_dim_swa);
+    const std::size_t q_gate_dim = cfg_.is_deepseek2()
+        ? (cfg_.n_q_heads * cfg_.attn_head_dim_mla_k)
+        : ((cfg_.is_gemma4() || cfg_.is_qwen3_moe() || cfg_.is_gpt_oss())
+               ? (cfg_.n_q_heads * max_head_dim)
+               : (cfg_.n_q_heads * 2 * cfg_.attn_head_dim));
+    const std::size_t kv_dim = cfg_.is_deepseek2()
+        ? (cfg_.kv_lora_rank + cfg_.rope_dim)
+        : std::max(cfg_.n_kv_heads * cfg_.attn_head_dim, cfg_.n_kv_heads_swa * cfg_.attn_head_dim_swa);
+    const std::size_t ssm_qkv_dim = (cfg_.is_gemma4() || cfg_.is_qwen3_moe() || cfg_.is_gpt_oss() || cfg_.is_deepseek2())
         ? 0
         : (2 * cfg_.ssm_group_count * cfg_.ssm_state_size + cfg_.ssm_inner_size);
-    const std::size_t attn_out_dim =
-        std::max(cfg_.n_q_heads * max_head_dim, cfg_.ssm_inner_size);
-    const std::size_t ffn_scratch_dim = cfg_.is_gemma4()
-        ? cfg_.intermediate_size
+    const std::size_t attn_out_dim = cfg_.is_deepseek2()
+        ? (cfg_.n_q_heads * cfg_.attn_head_dim_mla_v)
+        : std::max(cfg_.n_q_heads * max_head_dim, cfg_.ssm_inner_size);
+    const std::size_t ffn_scratch_dim = (cfg_.is_gemma4() || cfg_.is_deepseek2())
+        ? std::max(cfg_.intermediate_size, cfg_.expert_ffn_size)
         : (cfg_.is_moe() ? std::max<std::size_t>(cfg_.shared_expert_ffn_size, 512) : cfg_.intermediate_size);
 
     tok_ids_buf_ = UsmBuffer::allocate(ctx_, M * sizeof(std::int32_t), AllocKind::Shared, tracker, "tok_ids");
@@ -1064,12 +1116,18 @@ Qwen35Model::Qwen35Model(
     x_norm_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.hidden_size * sizeof(float), AllocKind::Device, tracker, "x_norm");
     q_or_qkv_buf_ = UsmBuffer::allocate(
         ctx_, M * std::max(q_gate_dim, ssm_qkv_dim) * sizeof(float), AllocKind::Device, tracker, "q_qkv");
-    if (!cfg_.is_gemma4() && !cfg_.is_qwen3_moe() && !cfg_.is_gpt_oss()) {
+    if (!cfg_.is_gemma4() && !cfg_.is_qwen3_moe() && !cfg_.is_gpt_oss() && !cfg_.is_deepseek2()) {
         qkv_conv_buf_ = UsmBuffer::allocate(ctx_, M * ssm_qkv_dim * sizeof(float), AllocKind::Device, tracker, "qkv_conv");
         alpha_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.ssm_time_step_rank * sizeof(float), AllocKind::Device, tracker, "alpha");
         beta_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.ssm_time_step_rank * sizeof(float), AllocKind::Device, tracker, "beta");
     } else if (cfg_.is_gemma4()) {
         gemma_res_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.hidden_size * sizeof(float), AllocKind::Device, tracker, "gemma_res");
+    } else if (cfg_.is_deepseek2()) {
+        mla_q_a_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.q_lora_rank * sizeof(float), AllocKind::Device, tracker, "mla_q_a");
+        mla_q_abs_buf_ = UsmBuffer::allocate(
+            ctx_, M * cfg_.n_q_heads * (cfg_.kv_lora_rank + cfg_.rope_dim) * sizeof(float), AllocKind::Device, tracker, "mla_q_abs");
+        mla_attn_lat_buf_ = UsmBuffer::allocate(
+            ctx_, M * cfg_.n_q_heads * cfg_.kv_lora_rank * sizeof(float), AllocKind::Device, tracker, "mla_attn_lat");
     }
     kv_or_z_buf_ = UsmBuffer::allocate(
         ctx_, M * std::max(2 * kv_dim, cfg_.ssm_inner_size) * sizeof(float), AllocKind::Device, tracker, "kv_z");
@@ -1228,6 +1286,10 @@ void Qwen35Model::forward_chunk(
     }
     if (cfg_.is_gpt_oss()) {
         forward_chunk_gpt_oss(token_ids, M, state, compute_logits, all_token_logits);
+        return;
+    }
+    if (cfg_.is_deepseek2()) {
+        forward_chunk_deepseek2(token_ids, M, state, compute_logits, all_token_logits);
         return;
     }
     sycl::queue& q = ctx_.queue();
@@ -2407,6 +2469,269 @@ void Qwen35Model::forward_chunk_gpt_oss(
         const double lm_ms = prof_dt(t_lm0, std::chrono::steady_clock::now());
         std::ostringstream ps;
         ps << "GPT-OSS M=" << M << " | Attn=" << prof_attn_ms << "ms | MoE=" << prof_moe_ms
+           << "ms | LMHead=" << lm_ms << "ms";
+        log_msg(LogLevel::Info, "profile", ps.str());
+    }
+}
+
+void Qwen35Model::forward_chunk_deepseek2(
+    const std::int32_t* token_ids,
+    std::size_t M,
+    HybridSequenceState& state,
+    bool compute_logits,
+    bool all_token_logits) {
+    sycl::queue& q = ctx_.queue();
+    const std::size_t start_pos = state.seq_len();
+    if (start_pos + M > state.config().max_seq_len) {
+        throw std::runtime_error("Sequence length exceeds HybridSequenceState max_seq_len.");
+    }
+
+    auto* tok_ptr = tok_ids_buf_.as<std::int32_t>();
+    auto* pos_ptr = pos_buf_.as<std::int32_t>();
+    for (std::size_t t = 0; t < M; ++t) {
+        tok_ptr[t] = token_ids[t];
+        pos_ptr[t] = static_cast<std::int32_t>(start_pos + t);
+    }
+
+    float* x = x_buf_.as<float>();
+    float* x_norm = x_norm_buf_.as<float>();
+    float* q_a = mla_q_a_buf_.as<float>();
+    float* q_raw = q_or_qkv_buf_.as<float>();
+    float* q_abs = mla_q_abs_buf_.as<float>();
+    float* kv_raw = kv_or_z_buf_.as<float>();
+    float* attn_lat = mla_attn_lat_buf_.as<float>();
+    float* attn_out = attn_out_buf_.as<float>();
+    float* ffn_gate = ffn_gate_buf_.as<float>();
+    float* ffn_up = ffn_up_buf_.as<float>();
+
+    const std::size_t H = cfg_.hidden_size;
+    const std::size_t I = cfg_.intermediate_size;
+    const std::size_t n_heads = cfg_.n_q_heads;
+    const std::size_t q_rank = cfg_.q_lora_rank;
+    const std::size_t kv_rank = cfg_.kv_lora_rank;
+    const std::size_t rope_dim = cfg_.rope_dim;
+    const std::size_t head_k_mla = cfg_.attn_head_dim_mla_k;
+    const std::size_t head_v_mla = cfg_.attn_head_dim_mla_v;
+    const std::size_t nope_dim = head_k_mla - rope_dim;
+    const std::size_t k_dim = kv_rank + rope_dim;
+    const float kq_scale = 1.0f / std::sqrt(static_cast<float>(head_k_mla));
+    const std::size_t top_k = cfg_.expert_used_count;
+    const std::size_t inter = cfg_.expert_ffn_size;
+    const std::size_t n_experts = cfg_.expert_count;
+    const bool use_sigmoid = (cfg_.expert_gating_func == 2);
+
+    // 1. Token embeddings -> x[M, H]
+    if (token_embd_mmap_) {
+        float* host_x = embd_host_buf_.as<float>();
+        embedding_lookup_mmap_cpu(token_ids, token_embd_, host_x, M, H);
+        q.memcpy(x, host_x, M * H * sizeof(float));
+    } else {
+        embedding_lookup_f32(q, tok_ptr, token_embd_, x, M, H);
+    }
+
+    static const bool do_profile = env_flag_set("IEARC_PROFILE");
+    double prof_attn_ms = 0.0, prof_moe_ms = 0.0;
+    auto prof_mark = [&]() {
+        q.wait_and_throw();
+        return std::chrono::steady_clock::now();
+    };
+    auto prof_dt = [](auto t0, auto t1) {
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
+        const LayerWeights& lw = layers_[l];
+        const auto t_a0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
+
+        // 1. Pre-Attention RMSNorm
+        kernels::rmsnorm_f32(q, x, lw.attn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps, 0.0f);
+
+        // 2. MLA Q-LoRA: q_a -> RMSNorm -> q_b -> absorb W_k_b + NORM RoPE
+        linear_f32(q, x_norm, lw.attn_q_a, q_a, M, q_rank, H);
+        kernels::rmsnorm_f32(q, q_a, lw.attn_q_a_norm.ptr<float>(), q_a, M, q_rank, cfg_.rms_eps, 0.0f);
+        linear_f32(q, q_a, lw.attn_q_b, q_raw, M, n_heads * head_k_mla, q_rank);
+        kernels::mla_q_absorb_and_rope_f32(
+            q, q_raw, lw.attn_k_b, q_abs, pos_ptr,
+            M, n_heads, nope_dim, rope_dim, kv_rank, cfg_.rope_freq_base);
+
+        // 3. MLA KV-LoRA: kv_a_mqa -> RMSNorm(512) + NORM RoPE(64) -> single FP16 KV Cache
+        linear_f32(q, x_norm, lw.attn_kv_a_mqa, kv_raw, M, k_dim, H);
+        kernels::mla_kv_norm_rope_write_fp16(
+            q, kv_raw, lw.attn_kv_a_norm.ptr<float>(), state.k_cache(l), pos_ptr,
+            M, kv_rank, rope_dim, cfg_.rms_eps, cfg_.rope_freq_base);
+
+        // 4. Causal MLA Attention (MQA 1 KV head, k_dim=576, v_dim=512, scale=1/sqrt(256))
+        kernels::attention_mla_causal_f32(
+            q, q_abs, state.k_cache(l), attn_lat, pos_ptr,
+            M, n_heads, k_dim, kv_rank, kq_scale, &flash_scratch_, start_pos + M);
+
+        // 5. MLA V-Expansion (W_v_b [20, 256, 512]) + Output projection + residual -> x
+        kernels::mla_v_expand_f32(q, attn_lat, lw.attn_v_b, attn_out, M, n_heads, head_v_mla, kv_rank);
+        linear_f32(q, attn_out, lw.attn_output, x, M, H, n_heads * head_v_mla, /*residual=*/x);
+        if (do_profile) prof_attn_ms += prof_dt(t_a0, prof_mark());
+
+        // 6. Post-Attention FFN Norm
+        const auto t_m0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
+        kernels::rmsnorm_f32(q, x, lw.post_attn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps, 0.0f);
+
+        if (!cfg_.layer_is_moe(l)) {
+            // Leading Dense SwiGLU layer (blk.0)
+            linear_f32(q, x_norm, lw.ffn_gate, ffn_gate, M, I, H);
+            linear_f32(q, x_norm, lw.ffn_up, ffn_up, M, I, H);
+            kernels::swiglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * I);
+            linear_f32(q, ffn_gate, lw.ffn_down, x, M, H, I, /*residual=*/x);
+        } else {
+            // Un-gated Shared Expert fused with residual: shexp_out = x + W_down_shexp(silu(W_g) * W_u)
+            float* res_with_shexp = x;
+            if (lw.ffn_gate_shexp.data != nullptr) {
+                const std::size_t sh_i = static_cast<std::size_t>(lw.ffn_gate_shexp.shape[0]);
+                res_with_shexp = moe_shexp_out_.as<float>();
+                linear_f32(q, x_norm, lw.ffn_gate_shexp, ffn_gate, M, sh_i, H);
+                linear_f32(q, x_norm, lw.ffn_up_shexp, ffn_up, M, sh_i, H);
+                kernels::swiglu_f32(q, ffn_gate, ffn_up, ffn_gate, M * sh_i);
+                linear_f32(q, ffn_gate, lw.ffn_down_shexp, res_with_shexp, M, H, sh_i, /*residual=*/x);
+            }
+
+            // Sigmoid + exp_probs_b selection bias + top-K norm + expert_weights_scale (1.8)
+            auto* topk_ids = moe_topk_ids_.as<std::int32_t>();
+            auto* topk_w = moe_topk_weights_.as<float>();
+            auto* moe_mid = moe_mid_buf_.as<float>();
+            kernels::moe_router_topk_f32(
+                q, x_norm, lw.ffn_gate_inp.ptr<float>(), topk_ids, topk_w,
+                M, H, n_experts, top_k, cfg_.expert_weights_norm,
+                moe_router_logits_.as<float>(), /*per_expert_scale=*/nullptr,
+                /*router_bias=*/nullptr, /*softmax_after_topk=*/false,
+                use_sigmoid,
+                lw.exp_probs_b.data ? lw.exp_probs_b.ptr<float>() : nullptr,
+                cfg_.expert_weights_scale);
+
+            if (!lw.moe_mmap_backed) {
+                if (M >= 4) {
+                    kernels::moe_group_tokens_by_expert(q, topk_ids, M, top_k, n_experts, moe_grouped_scratch_);
+                    kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps, moe_grouped_scratch_,
+                        moe_mid, M, top_k, n_experts, inter, H);
+                    kernels::moe_grouped_down_scatter_q4_arc_f32(
+                        q, moe_mid, lw.ffn_down_exps, topk_w, moe_grouped_scratch_,
+                        x, M, top_k, n_experts, H, inter, /*residual=*/res_with_shexp);
+                } else {
+                    kernels::moe_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps, topk_ids,
+                        moe_mid, M, top_k, inter, H);
+                    kernels::moe_down_accumulate_q4_arc_f32(
+                        q, moe_mid, lw.ffn_down_exps, topk_ids, topk_w,
+                        x, M, top_k, H, inter, /*residual=*/res_with_shexp);
+                }
+            } else if (gpu_expert_cache_.enabled()) {
+                q.wait_and_throw();
+                const auto prep = gpu_expert_cache_.prepare_layer(
+                    q, l, lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps,
+                    topk_ids, M, top_k);
+                if (M >= 4 && prep.effective_n_experts <= 2048) {
+                    kernels::moe_group_tokens_by_expert(
+                        q, prep.slot_ids, M, top_k, prep.effective_n_experts, moe_grouped_scratch_);
+                    kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, gpu_expert_cache_.gate_view(), gpu_expert_cache_.up_view(),
+                        moe_grouped_scratch_, moe_mid, M, top_k, prep.effective_n_experts, inter, H);
+                    kernels::moe_grouped_down_scatter_q4_arc_f32(
+                        q, moe_mid, gpu_expert_cache_.down_view(), topk_w, moe_grouped_scratch_,
+                        x, M, top_k, prep.effective_n_experts, H, inter, /*residual=*/res_with_shexp);
+                } else {
+                    kernels::moe_gate_up_swiglu_q4_arc_f32(
+                        q, x_norm, gpu_expert_cache_.gate_view(), gpu_expert_cache_.up_view(),
+                        prep.slot_ids, moe_mid, M, top_k, inter, H);
+                    kernels::moe_down_accumulate_q4_arc_f32(
+                        q, moe_mid, gpu_expert_cache_.down_view(), prep.slot_ids, topk_w,
+                        x, M, top_k, H, inter, /*residual=*/res_with_shexp);
+                }
+            } else {
+                // Zero-copy CPU mmap fallback
+                q.memcpy(moe_cpu_x_norm_.data(), x_norm, M * H * sizeof(float));
+                q.memcpy(moe_cpu_out_.data(), res_with_shexp, M * H * sizeof(float));
+                q.wait_and_throw();
+                const float* lut = fp16_lut();
+                const bool is_g32 = (lw.ffn_gate_exps.dtype == DType::Q4_ARC_G32);
+                const std::uint32_t gs = is_g32 ? 32u : 128u;
+                const std::uint8_t* g_qs = lw.ffn_gate_exps.q4_qs();
+                const auto* g_sc = reinterpret_cast<const std::uint16_t*>(lw.ffn_gate_exps.q4_scales());
+                const std::uint8_t* u_qs = lw.ffn_up_exps.q4_qs();
+                const auto* u_sc = reinterpret_cast<const std::uint16_t*>(lw.ffn_up_exps.q4_scales());
+                const std::uint8_t* d_qs = lw.ffn_down_exps.q4_qs();
+                const auto* d_sc = reinterpret_cast<const std::uint16_t*>(lw.ffn_down_exps.q4_scales());
+                const std::size_t gu_row_qs = H >> 1, gu_row_sc = H / gs;
+                const std::size_t gu_exp_qs = inter * gu_row_qs, gu_exp_sc = inter * gu_row_sc;
+                const std::size_t dn_row_qs = inter >> 1, dn_row_sc = inter / gs;
+                const std::size_t dn_exp_qs = H * dn_row_qs, dn_exp_sc = H * dn_row_sc;
+
+                cpu_moe_pool_->parallel_for(M * top_k, [&](std::size_t mk) {
+                    const std::size_t m = mk / top_k;
+                    const std::size_t e = static_cast<std::size_t>(topk_ids[mk]);
+                    const float* xm = moe_cpu_x_norm_.data() + m * H;
+                    float* mid_mk = moe_cpu_mid_.data() + mk * inter;
+                    for (std::size_t r = 0; r < inter; ++r) {
+                        float vg = 0.0f, vu = 0.0f;
+                        if (is_g32) {
+                            dot_q4_gate_up_row_cpu<32>(
+                                g_qs + e * gu_exp_qs + r * gu_row_qs, g_sc + e * gu_exp_sc + r * gu_row_sc,
+                                u_qs + e * gu_exp_qs + r * gu_row_qs, u_sc + e * gu_exp_sc + r * gu_row_sc,
+                                lut, xm, H, vg, vu);
+                        } else {
+                            dot_q4_gate_up_row_cpu<128>(
+                                g_qs + e * gu_exp_qs + r * gu_row_qs, g_sc + e * gu_exp_sc + r * gu_row_sc,
+                                u_qs + e * gu_exp_qs + r * gu_row_qs, u_sc + e * gu_exp_sc + r * gu_row_sc,
+                                lut, xm, H, vg, vu);
+                        }
+                        mid_mk[r] = (vg / (1.0f + std::exp(-vg))) * vu;
+                    }
+                });
+                constexpr std::size_t kRowTile = 32;
+                const std::size_t row_tiles = (H + kRowTile - 1) / kRowTile;
+                cpu_moe_pool_->parallel_for(M * row_tiles, [&](std::size_t mt) {
+                    const std::size_t m = mt / row_tiles;
+                    const std::size_t r0 = (mt % row_tiles) * kRowTile;
+                    const std::size_t r1 = std::min(r0 + kRowTile, H);
+                    float* out_m = moe_cpu_out_.data() + m * H;
+                    for (std::size_t k = 0; k < top_k; ++k) {
+                        const std::size_t mk = m * top_k + k;
+                        const std::size_t e = static_cast<std::size_t>(topk_ids[mk]);
+                        const float w = topk_w[mk];
+                        const float* mid_mk = moe_cpu_mid_.data() + mk * inter;
+                        for (std::size_t r = r0; r < r1; ++r) {
+                            const float vd = is_g32
+                                ? dot_q4_row_cpu<32>(d_qs + e * dn_exp_qs + r * dn_row_qs, d_sc + e * dn_exp_sc + r * dn_row_sc, lut, mid_mk, inter)
+                                : dot_q4_row_cpu<128>(d_qs + e * dn_exp_qs + r * dn_row_qs, d_sc + e * dn_exp_sc + r * dn_row_sc, lut, mid_mk, inter);
+                            out_m[r] += w * vd;
+                        }
+                    }
+                });
+                q.memcpy(x, moe_cpu_out_.data(), M * H * sizeof(float));
+            }
+        }
+        if (do_profile) prof_moe_ms += prof_dt(t_m0, prof_mark());
+    }
+
+    state.advance(M);
+
+    const auto t_lm0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
+    if (compute_logits) {
+        float* last_h = last_hidden_buf_.as<float>();
+        if (all_token_logits && M > 1) {
+            kernels::rmsnorm_f32(q, x, output_norm_.ptr<float>(), last_h, M, H, cfg_.rms_eps, 0.0f);
+            linear_f32(q, last_h, output_w_, logits_buf_.as<float>(), M, cfg_.vocab_size, H);
+        } else {
+            const float* x_last = x + (M - 1) * H;
+            kernels::rmsnorm_f32(q, x_last, output_norm_.ptr<float>(), last_h, 1, H, cfg_.rms_eps, 0.0f);
+            linear_f32(q, last_h, output_w_, logits_buf_.as<float>(), 1, cfg_.vocab_size, H);
+        }
+    }
+
+    if (do_profile || !compute_logits) {
+        q.wait_and_throw();
+    }
+    if (do_profile) {
+        const double lm_ms = prof_dt(t_lm0, std::chrono::steady_clock::now());
+        std::ostringstream ps;
+        ps << "DeepSeek2/GLM4.7 M=" << M << " | Attn=" << prof_attn_ms << "ms | MoE=" << prof_moe_ms
            << "ms | LMHead=" << lm_ms << "ms";
         log_msg(LogLevel::Info, "profile", ps.str());
     }

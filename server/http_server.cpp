@@ -812,7 +812,8 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 const RenderedChatPrompt rendered = render_qwen35_chat_prompt(
                     jreq, cfg_.default_enable_thinking, model_->config().is_qwen4(),
                     cfg_.default_system_prompt, model_->config().is_gemma4(),
-                    model_->config().is_qwen3_moe(), cfg_.default_reasoning_effort);
+                    model_->config().is_qwen3_moe(), cfg_.default_reasoning_effort,
+                    model_->config().is_gpt_oss());
                 std::vector<std::int32_t> prompt_tokens =
                     tokenizer_->encode(rendered.full_prompt, /*parse_special=*/true);
 
@@ -1068,7 +1069,11 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 telemetry_.state.store(static_cast<int>(ModelRunState::Generating), std::memory_order_relaxed);
 
                 // Prepare incremental parser + streaming/accumulation buffers
-                QwenStreamParser parser(rendered.starts_in_thinking, model_->config().is_gemma4());
+                QwenStreamParser parser(
+                    rendered.starts_in_thinking,
+                    model_->config().is_gemma4(),
+                    model_->config().is_gpt_oss(),
+                    model_->config().is_gpt_oss() && !rendered.thinking_enabled);
                 std::vector<StreamEvent> events;
                 std::string full_content;
                 std::string full_reasoning;
@@ -1147,7 +1152,9 @@ void LocalOpenAIServer::run(std::atomic<bool>& stop_flag) {
                 bool need_force_close_think = false;
                 std::vector<std::int32_t> close_think_tokens;
                 if (think_budget > 0) {
-                    const char* close_str = model_->config().is_gemma4() ? "\n<channel|>\n" : "\n</think>\n";
+                    const char* close_str = model_->config().is_gpt_oss()
+                        ? "<|end|><|start|>assistant<|channel|>final<|message|>"
+                        : (model_->config().is_gemma4() ? "\n<channel|>\n" : "\n</think>\n");
                     close_think_tokens = tokenizer_->encode(close_str, /*parse_special=*/true);
                 }
 

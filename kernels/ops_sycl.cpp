@@ -89,7 +89,9 @@ sycl::event partial_rope_f32(
     float norm_weight_offset,
     std::size_t head_stride,
     const std::int32_t* pos_mrope,
-    const float* rope_freqs) {
+    const float* rope_freqs,
+    const float* rope_inv_freqs,
+    float rope_mscale) {
     if (n_tokens == 0 || n_heads == 0) {
         return sycl::event{};
     }
@@ -137,9 +139,10 @@ sycl::event partial_rope_f32(
                 const std::size_t s1_lim = 3 * ((half_rope + 1) / 3);
                 const std::size_t s2_lim = 3 * (half_rope / 3);
                 for (std::size_t i = lid; i < half_rope; i += kWgSize) {
-                    float inv_freq = sycl::pow(
-                        freq_base, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
-                    if (rope_freqs != nullptr) {
+                    float inv_freq = (rope_inv_freqs != nullptr)
+                        ? rope_inv_freqs[i]
+                        : sycl::pow(freq_base, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+                    if (rope_inv_freqs == nullptr && rope_freqs != nullptr) {
                         inv_freq /= rope_freqs[i];
                     }
                     float pos_eff = pos;
@@ -151,7 +154,8 @@ sycl::event partial_rope_f32(
                     }
                     const float angle = pos_eff * inv_freq;
                     float c = 0.0f;
-                    const float s = sycl::sincos(angle, &c);
+                    const float s = sycl::sincos(angle, &c) * rope_mscale;
+                    c *= rope_mscale;
                     const float x0 = smem[i];
                     const float x1 = smem[i + half_rope];
                     dst[i] = x0 * c - x1 * s;
@@ -184,7 +188,9 @@ sycl::event rope_and_kv_write_fp16(
     const std::int32_t* pos_mrope,
     const float* rope_freqs,
     bool v_weightless_norm,
-    std::size_t kv_ring_size) {
+    std::size_t kv_ring_size,
+    const float* rope_inv_freqs,
+    float rope_mscale) {
     if (n_tokens == 0 || n_kv_heads == 0) {
         return sycl::event{};
     }
@@ -254,9 +260,10 @@ sycl::event rope_and_kv_write_fp16(
                 const std::size_t s1_lim = 3 * ((half_rope + 1) / 3);
                 const std::size_t s2_lim = 3 * (half_rope / 3);
                 for (std::size_t i = lid; i < half_rope; i += kWgSize) {
-                    float inv_freq = sycl::pow(
-                        freq_base, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
-                    if (rope_freqs != nullptr) {
+                    float inv_freq = (rope_inv_freqs != nullptr)
+                        ? rope_inv_freqs[i]
+                        : sycl::pow(freq_base, -static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+                    if (rope_inv_freqs == nullptr && rope_freqs != nullptr) {
                         inv_freq /= rope_freqs[i];
                     }
                     float pos_eff = pos;
@@ -268,7 +275,8 @@ sycl::event rope_and_kv_write_fp16(
                     }
                     const float angle = pos_eff * inv_freq;
                     float c = 0.0f;
-                    const float s = sycl::sincos(angle, &c);
+                    const float s = sycl::sincos(angle, &c) * rope_mscale;
+                    c *= rope_mscale;
                     const float x0 = smem[i];
                     const float x1 = smem[i + half_rope];
                     k_dst[i] = sycl::half(x0 * c - x1 * s);
@@ -354,6 +362,44 @@ sycl::event add_residual_f32(
                 const std::size_t idx = item.get_global_linear_id();
                 if (idx >= n) return;
                 out[idx] = a[idx] + b[idx];
+            });
+    });
+}
+
+sycl::event add_bias_f32(
+    sycl::queue& q,
+    float* y,
+    const float* bias,
+    std::size_t M,
+    std::size_t N) {
+    if (M == 0 || N == 0 || bias == nullptr) return sycl::event{};
+    constexpr std::size_t kWgSize = 256;
+    if ((N & 3u) == 0u) {
+        const std::size_t n4 = N >> 2;
+        const std::size_t total4 = M * n4;
+        const std::size_t global = ((total4 + kWgSize - 1) / kWgSize) * kWgSize;
+        return q.submit([&](sycl::handler& h) {
+            h.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kWgSize)),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const std::size_t idx = item.get_global_linear_id();
+                    if (idx >= total4) return;
+                    const std::size_t col4 = idx % n4;
+                    auto* y4 = reinterpret_cast<sycl::float4*>(y);
+                    const auto* b4 = reinterpret_cast<const sycl::float4*>(bias);
+                    y4[idx] += b4[col4];
+                });
+        });
+    }
+    const std::size_t total = M * N;
+    const std::size_t global = ((total + kWgSize - 1) / kWgSize) * kWgSize;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kWgSize)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const std::size_t idx = item.get_global_linear_id();
+                if (idx >= total) return;
+                y[idx] += bias[idx % N];
             });
     });
 }

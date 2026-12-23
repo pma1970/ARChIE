@@ -27,7 +27,9 @@ sycl::event moe_router_topk_f32(
     std::size_t top_k,
     bool norm_topk_prob = true,
     float* router_logits_scratch = nullptr,
-    const float* per_expert_scale = nullptr);  // optional [n_experts] Gemma4 down_exps.scale
+    const float* per_expert_scale = nullptr,   // optional [n_experts] Gemma4 down_exps.scale
+    const float* router_bias = nullptr,        // optional [n_experts] GPT-OSS ffn_gate_inp.bias
+    bool softmax_after_topk = false);          // GPT-OSS: pick top-K on raw logits, then softmax over top-K
 
 // Fused MoE Expert Gate + Up + SwiGLU over 3D Q4_ARC expert tensors:
 //   W_gate_exps: [n_experts, moe_inter, hidden_size] (Q4_ARC_G32 or Q4_ARC_G128)
@@ -46,7 +48,10 @@ sycl::event moe_gate_up_swiglu_q4_arc_f32(
     std::size_t top_k,
     std::size_t moe_inter,
     std::size_t hidden_size,
-    bool use_geglu = false);
+    bool use_geglu = false,
+    bool use_oai_swiglu = false,
+    const float* gate_bias = nullptr,   // optional [n_experts, moe_inter] F32 (GPT-OSS)
+    const float* up_bias = nullptr);    // optional [n_experts, moe_inter] F32 (GPT-OSS)
 
 // Fused MoE Expert Down projection + weighted sum over top_k experts + residual add:
 //   W_down_exps:  [n_experts, hidden_size, moe_inter] (Q4_ARC_G32 or Q4_ARC_G128)
@@ -65,7 +70,8 @@ sycl::event moe_down_accumulate_q4_arc_f32(
     std::size_t top_k,
     std::size_t hidden_size,
     std::size_t moe_inter,
-    const float* residual = nullptr);
+    const float* residual = nullptr,
+    const float* down_bias = nullptr);  // optional [n_experts, hidden_size] F32 (GPT-OSS)
 
 // Shared-expert sigmoid scalar gate + accumulate into `out`:
 //   gate_scalar[m] = sigmoid(dot(x_norm[m], shexp_gate_inp))
@@ -114,7 +120,10 @@ sycl::event moe_grouped_gate_up_swiglu_q4_arc_f32(
     std::size_t n_experts,
     std::size_t moe_inter,
     std::size_t hidden_size,
-    bool use_geglu = false);
+    bool use_geglu = false,
+    bool use_oai_swiglu = false,
+    const float* gate_bias = nullptr,
+    const float* up_bias = nullptr);
 
 // Stage 2: Expert-Grouped Down projection + weighted atomic scatter + optional residual:
 // Reads W_down[e] ONCE from DRAM per tile of up to 8 tokens!
@@ -130,7 +139,8 @@ sycl::event moe_grouped_down_scatter_q4_arc_f32(
     std::size_t n_experts,
     std::size_t hidden_size,
     std::size_t moe_inter,
-    const float* residual = nullptr);
+    const float* residual = nullptr,
+    const float* down_bias = nullptr);
 
 // Single-launch vectorized (16-byte uint4) GPU scatter-upload from pinned USM Host staging
 // directly into USM Device GpuExpertCache slots (eliminates WDDM pageable q.memcpy traps!).

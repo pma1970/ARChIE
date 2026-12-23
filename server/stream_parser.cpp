@@ -291,9 +291,16 @@ bool try_format_param_value_as_json(std::string_view raw, std::string& out_json)
 
 }  // namespace
 
-QwenStreamParser::QwenStreamParser(bool starts_in_thinking, bool is_gemma4)
-    : state_(starts_in_thinking ? State::Thinking : State::Content),
+QwenStreamParser::QwenStreamParser(
+    bool starts_in_thinking,
+    bool is_gemma4,
+    bool is_gpt_oss,
+    bool gpt_oss_starts_in_final)
+    : state_(is_gpt_oss
+                 ? (gpt_oss_starts_in_final ? State::Content : State::HarmonyHeader)
+                 : (starts_in_thinking ? State::Thinking : State::Content)),
       is_gemma4_(is_gemma4),
+      is_gpt_oss_(is_gpt_oss),
       think_open_(is_gemma4 ? kGemmaThinkOpen : kThinkOpen),
       think_close_(is_gemma4 ? kGemmaThinkClose : kThinkClose),
       tool_open_(is_gemma4 ? kGemmaToolOpen : kToolOpen),
@@ -418,9 +425,125 @@ bool QwenStreamParser::parse_tool_call_body(std::string_view body, ParsedToolCal
     return false;
 }
 
+void QwenStreamParser::feed_harmony(std::vector<StreamEvent>& out_events) {
+    constexpr std::string_view kMsgTag = "<|message|>";
+    constexpr std::string_view kEndTag = "<|end|>";
+    constexpr std::string_view kCallTag = "<|call|>";
+    constexpr std::string_view kRetTag = "<|return|>";
+    constexpr std::string_view kStartTag = "<|start|>";
+
+    auto find_first_stop = [&](std::string_view s, std::size_t& tag_len) -> std::size_t {
+        std::size_t best = std::string_view::npos;
+        tag_len = 0;
+        for (std::string_view t : {kEndTag, kCallTag, kRetTag, kStartTag}) {
+            const std::size_t p = s.find(t);
+            if (p != std::string_view::npos && p < best) {
+                best = p;
+                tag_len = t.size();
+            }
+        }
+        return best;
+    };
+
+    auto max_stop_hold = [&](std::string_view s) -> std::size_t {
+        std::size_t h = 0;
+        for (std::string_view t : {kEndTag, kCallTag, kRetTag, kStartTag}) {
+            h = std::max(h, partial_tag_suffix_len(s, t));
+        }
+        return h;
+    };
+
+    while (!buf_.empty()) {
+        if (state_ == State::HarmonyHeader) {
+            const std::size_t msg_pos = buf_.find(kMsgTag);
+            if (msg_pos == std::string_view::npos) {
+                // Still accumulating header tokens (`<|channel|>analysis`, `to=functions.foo`, etc.)
+                break;
+            }
+            const std::string header = buf_.substr(0, msg_pos);
+            buf_.erase(0, msg_pos + kMsgTag.size());
+
+            // Check for tool call recipient `to=functions.<name>`
+            const std::size_t fn_pos = header.find("to=functions.");
+            if (fn_pos != std::string::npos) {
+                const std::size_t ns = fn_pos + std::string_view("to=functions.").size();
+                std::size_t ne = ns;
+                while (ne < header.size() &&
+                       header[ne] != ' ' && header[ne] != '\t' &&
+                       header[ne] != '\r' && header[ne] != '\n' &&
+                       header[ne] != '<') {
+                    ++ne;
+                }
+                harmony_tool_name_ = header.substr(ns, ne - ns);
+                tool_buf_.clear();
+                state_ = State::ToolCall;
+            } else if (header.find("analysis") != std::string::npos) {
+                state_ = State::Thinking;
+            } else {
+                state_ = State::Content;
+            }
+            continue;
+        }
+
+        std::size_t tag_len = 0;
+        const std::size_t stop_pos = find_first_stop(buf_, tag_len);
+        if (state_ == State::ToolCall) {
+            if (stop_pos != std::string_view::npos) {
+                tool_buf_.append(buf_, 0, stop_pos);
+                const bool is_start = (buf_.compare(stop_pos, kStartTag.size(), kStartTag) == 0);
+                buf_.erase(0, stop_pos + (is_start ? 0 : tag_len));
+
+                ParsedToolCall tc;
+                tc.id = "call_iearc_" + std::to_string(next_tool_index_++);
+                tc.name = harmony_tool_name_;
+                const std::string_view body_t = trim(tool_buf_);
+                tc.arguments_json = body_t.empty() ? "{}" : std::string(body_t);
+                if (!tc.name.empty()) {
+                    out_events.push_back(StreamEvent{StreamEventKind::ToolCall, {}, std::move(tc)});
+                }
+                tool_buf_.clear();
+                harmony_tool_name_.clear();
+                state_ = State::HarmonyHeader;
+                continue;
+            }
+            const std::size_t hold = max_stop_hold(buf_);
+            const std::size_t take_len = buf_.size() - hold;
+            if (take_len > 0) {
+                tool_buf_.append(buf_, 0, take_len);
+                buf_.erase(0, take_len);
+            }
+            break;
+        }
+
+        // State::Thinking or State::Content
+        const StreamEventKind kind =
+            (state_ == State::Thinking) ? StreamEventKind::ReasoningDelta : StreamEventKind::ContentDelta;
+        if (stop_pos != std::string_view::npos) {
+            if (stop_pos > 0) {
+                out_events.push_back(StreamEvent{kind, buf_.substr(0, stop_pos), {}});
+            }
+            const bool is_start = (buf_.compare(stop_pos, kStartTag.size(), kStartTag) == 0);
+            buf_.erase(0, stop_pos + (is_start ? 0 : tag_len));
+            state_ = State::HarmonyHeader;
+            continue;
+        }
+        const std::size_t hold = max_stop_hold(buf_);
+        const std::size_t emit_len = buf_.size() - hold;
+        if (emit_len > 0) {
+            out_events.push_back(StreamEvent{kind, buf_.substr(0, emit_len), {}});
+            buf_.erase(0, emit_len);
+        }
+        break;
+    }
+}
+
 void QwenStreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& out_events) {
     if (chunk.empty()) return;
     buf_.append(chunk);
+    if (is_gpt_oss_) {
+        feed_harmony(out_events);
+        return;
+    }
 
     while (!buf_.empty()) {
         if (state_ == State::Thinking) {
@@ -529,6 +652,31 @@ void QwenStreamParser::feed(std::string_view chunk, std::vector<StreamEvent>& ou
 }
 
 void QwenStreamParser::finish(std::vector<StreamEvent>& out_events) {
+    if (is_gpt_oss_) {
+        if (state_ == State::ToolCall) {
+            tool_buf_.append(buf_);
+            buf_.clear();
+            ParsedToolCall tc;
+            tc.id = "call_iearc_" + std::to_string(next_tool_index_++);
+            tc.name = harmony_tool_name_;
+            const std::string_view body_t = trim(tool_buf_);
+            tc.arguments_json = body_t.empty() ? "{}" : std::string(body_t);
+            if (!tc.name.empty()) {
+                out_events.push_back(StreamEvent{StreamEventKind::ToolCall, {}, std::move(tc)});
+            }
+            tool_buf_.clear();
+            harmony_tool_name_.clear();
+        } else if (state_ == State::HarmonyHeader) {
+            buf_.clear();  // Drop incomplete trailing Harmony control header
+        } else if (!buf_.empty()) {
+            out_events.push_back(StreamEvent{
+                state_ == State::Thinking ? StreamEventKind::ReasoningDelta : StreamEventKind::ContentDelta,
+                buf_,
+                {}});
+            buf_.clear();
+        }
+        return;
+    }
     if (state_ == State::ToolCall) {
         tool_buf_.append(buf_);
         buf_.clear();

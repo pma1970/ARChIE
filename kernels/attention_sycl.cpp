@@ -39,7 +39,8 @@ sycl::event launch_gqa_single_stage(
     std::size_t qsa_n_top_blocks,
     std::size_t qsa_kpool,
     std::size_t sliding_window,
-    std::size_t kv_ring_size) {
+    std::size_t kv_ring_size,
+    const float* attn_sinks) {
     const std::size_t total_wgs = n_tokens * n_q_heads;
     const std::size_t gqa_ratio = n_q_heads / n_kv_heads;
     const std::size_t q_tok_stride = n_q_heads * q_head_stride;
@@ -141,13 +142,15 @@ sycl::event launch_gqa_single_stage(
 
                 // Merge all 16 sub-groups in parallel across head_dim (supports head_dim up to 512!)
                 const std::size_t lid = item.get_local_linear_id();
-                float m_global = -std::numeric_limits<float>::infinity();
+                float m_global = (attn_sinks != nullptr)
+                    ? attn_sinks[head]
+                    : -std::numeric_limits<float>::infinity();
                 for (std::size_t s = 0; s < kSgsPerWg; ++s) {
                     if (smem_l[s] > 0.0f) {
                         m_global = sycl::fmax(m_global, smem_m[s]);
                     }
                 }
-                float l_total = 0.0f;
+                float l_total = (attn_sinks != nullptr) ? sycl::exp(attn_sinks[head] - m_global) : 0.0f;
                 for (std::size_t s = 0; s < kSgsPerWg; ++s) {
                     const float ls = smem_l[s];
                     if (ls > 0.0f) {
@@ -197,7 +200,8 @@ sycl::event launch_gqa_flash_decode_splitkv(
     const std::int32_t* qsa_sel_counts,
     std::size_t qsa_kpool,
     std::size_t sliding_window,
-    std::size_t kv_ring_size) {
+    std::size_t kv_ring_size,
+    const float* attn_sinks) {
     const std::size_t gqa_ratio = n_q_heads / n_kv_heads;
     const std::size_t target_splits = std::max<std::size_t>(1, kv_len_hint / 128);
     const std::size_t n_splits = std::min(scratch.max_splits, std::min<std::size_t>(16, target_splits));
@@ -522,13 +526,15 @@ sycl::event launch_gqa_flash_decode_splitkv(
                 const std::size_t lid = item.get_local_linear_id();
 
                 const std::size_t base = head * n_splits;
-                float m_global = -std::numeric_limits<float>::infinity();
+                float m_global = (attn_sinks != nullptr)
+                    ? attn_sinks[head]
+                    : -std::numeric_limits<float>::infinity();
                 for (std::size_t s = 0; s < n_splits; ++s) {
                     if (p_l[base + s] > 0.0f) {
                         m_global = sycl::fmax(m_global, p_m[base + s]);
                     }
                 }
-                float l_total = 0.0f;
+                float l_total = (attn_sinks != nullptr) ? sycl::exp(attn_sinks[head] - m_global) : 0.0f;
                 for (std::size_t s = 0; s < n_splits; ++s) {
                     const float ls = p_l[base + s];
                     if (ls > 0.0f) {
@@ -579,7 +585,8 @@ sycl::event attention_gqa_causal_f32(
     std::size_t qsa_n_top_blocks,
     std::size_t qsa_kpool,
     std::size_t sliding_window,
-    std::size_t kv_ring_size) {
+    std::size_t kv_ring_size,
+    const float* attn_sinks) {
     if (n_tokens == 0 || n_q_heads == 0) {
         return sycl::event{};
     }
@@ -608,14 +615,14 @@ sycl::event attention_gqa_causal_f32(
             q, Q, out_gate, K_cache, V_cache, out, positions,
             n_q_heads, n_kv_heads, head_dim, scale, q_head_stride, gate_head_stride,
             *decode_scratch, eff_hint, qsa_sel_blocks, qsa_sel_counts, qsa_kpool,
-            sliding_window, kv_ring_size);
+            sliding_window, kv_ring_size, attn_sinks);
     }
 
     return launch_gqa_single_stage(
         q, Q, out_gate, K_cache, V_cache, out, positions,
         n_tokens, n_q_heads, n_kv_heads, head_dim, scale, q_head_stride, gate_head_stride,
         qsa_sel_blocks, qsa_sel_counts, qsa_n_top_blocks, qsa_kpool,
-        sliding_window, kv_ring_size);
+        sliding_window, kv_ring_size, attn_sinks);
 }
 
 }  // namespace iearc::kernels

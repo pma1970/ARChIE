@@ -32,7 +32,11 @@ struct StreamEvent {
 //   - Preserves valid C++/HTML angle brackets (e.g. `#include <vector>`) safely
 class QwenStreamParser {
 public:
-    explicit QwenStreamParser(bool starts_in_thinking = false, bool is_gemma4 = false);
+    explicit QwenStreamParser(
+        bool starts_in_thinking = false,
+        bool is_gemma4 = false,
+        bool is_gpt_oss = false,
+        bool gpt_oss_starts_in_final = false);
 
     // Feed newly decoded text piece and append zero or more complete StreamEvents.
     void feed(std::string_view chunk, std::vector<StreamEvent>& out_events);
@@ -50,19 +54,23 @@ private:
         Content,
         Thinking,
         ToolCall,
+        HarmonyHeader,
     };
 
     static std::size_t partial_tag_suffix_len(std::string_view buf, std::string_view tag);
     static std::string_view trim(std::string_view s);
+    void feed_harmony(std::vector<StreamEvent>& out_events);
 
     State state_;
     bool is_gemma4_ = false;
+    bool is_gpt_oss_ = false;
     std::string_view think_open_;
     std::string_view think_close_;
     std::string_view tool_open_;
     std::string_view tool_close_;
     std::string buf_;
     std::string tool_buf_;
+    std::string harmony_tool_name_;
     bool strip_leading_nl_in_think_ = false;
     bool strip_leading_ws_after_think_ = false;
     int next_tool_index_ = 0;

@@ -66,23 +66,31 @@ struct Qwen35Config {
     std::size_t n_kv_heads_swa = 0;      // 8
     std::size_t rope_dim_swa = 0;        // 256
     float rope_freq_base_swa = 10000.0f;
-    std::size_t sliding_window = 0;      // 1024
+    std::size_t sliding_window = 0;      // 1024 (Gemma4) / 128 (GPT-OSS)
     float final_logit_softcapping = 0.0f; // 30.0
     std::vector<std::uint8_t> is_swa_layer;
+
+    // YaRN RoPE scaling (GPT-OSS: factor=32, orig_ctx=4096, mscale=1+0.1*ln(32))
+    float yarn_factor = 1.0f;
+    std::size_t yarn_orig_ctx = 0;
+    float yarn_beta_fast = 32.0f;
+    float yarn_beta_slow = 1.0f;
+    float yarn_mscale = 1.0f;
 
     bool is_moe() const noexcept { return expert_count > 0; }
     bool is_qwen4() const noexcept { return hc_mult > 1; }
     bool is_gemma4() const noexcept { return architecture == "gemma4"; }
     bool is_qwen3_moe() const noexcept { return architecture == "qwen3moe"; }
+    bool is_gpt_oss() const noexcept { return architecture == "gpt-oss"; }
     bool has_qsa() const noexcept { return qsa_kpool > 0 && qsa_idx_heads > 0 && qsa_idx_dim > 0 && qsa_top_k > 0; }
 
     bool is_full_attention_layer(std::size_t layer) const noexcept {
-        if (is_gemma4() || is_qwen3_moe()) return true;
+        if (is_gemma4() || is_qwen3_moe() || is_gpt_oss()) return true;
         return ((layer + 1) % full_attention_interval) == 0;
     }
 
     bool layer_is_swa(std::size_t layer) const noexcept {
-        return is_gemma4() && layer < is_swa_layer.size() && is_swa_layer[layer] != 0;
+        return (is_gemma4() || is_gpt_oss()) && layer < is_swa_layer.size() && is_swa_layer[layer] != 0;
     }
 
     HybridStateConfig to_state_config(std::size_t max_seq_len) const noexcept {
@@ -107,8 +115,8 @@ struct Qwen35Config {
         if (is_qwen3_moe()) {
             sc.full_attention_interval = 1;
         }
-        if (is_gemma4()) {
-            sc.is_gemma4 = true;
+        if (is_gemma4() || is_gpt_oss()) {
+            sc.is_gemma4 = true;  // Enables heterogeneous SWA ring-buffer + Global KV cache
             sc.swa_window = sliding_window;
             sc.swa_ring_size = sliding_window + 16;  // +16 speculative rollback safety slack
             sc.n_kv_heads_swa = n_kv_heads_swa;
@@ -297,6 +305,17 @@ private:
         TensorView ffn_gate_inp_scale;   // [hidden] F32
         TensorView ffn_down_exps_scale;  // [n_experts] F32
         TensorView layer_output_scale;   // [1] F32
+
+        // GPT-OSS attention biases, learned sinks, and MoE biases
+        TensorView attn_q_bias;          // [n_q_heads * head_dim] F32
+        TensorView attn_k_bias;          // [n_kv_heads * head_dim] F32
+        TensorView attn_v_bias;          // [n_kv_heads * head_dim] F32
+        TensorView attn_output_bias;     // [hidden] F32
+        TensorView attn_sinks;           // [n_q_heads] F32
+        TensorView ffn_gate_inp_bias;    // [n_experts] F32
+        TensorView ffn_gate_exps_bias;   // [n_experts, moe_inter] F32
+        TensorView ffn_up_exps_bias;     // [n_experts, moe_inter] F32
+        TensorView ffn_down_exps_bias;   // [n_experts, hidden] F32
     };
 
     void load_tensor(
@@ -317,6 +336,12 @@ private:
         const std::uint8_t* is_custom_mask = nullptr,
         const std::int32_t* mrope_pos_override = nullptr);
     void forward_chunk_gemma4(
+        const std::int32_t* token_ids,
+        std::size_t n_tokens,
+        HybridSequenceState& state,
+        bool compute_logits,
+        bool all_token_logits);
+    void forward_chunk_gpt_oss(
         const std::int32_t* token_ids,
         std::size_t n_tokens,
         HybridSequenceState& state,
@@ -346,6 +371,8 @@ private:
     TensorView output_hc_up_;
     // Gemma 4 global proportional RoPE inverse frequency divisors ([head_dim/2] F32)
     TensorView rope_freqs_;
+    // GPT-OSS precomputed YaRN RoPE inverse frequencies ([rope_dim/2] F32 in USM Device)
+    UsmBuffer yarn_inv_freqs_buf_;
     PleSidecarTable ple_sidecar_;
     std::vector<LayerWeights> layers_;
 

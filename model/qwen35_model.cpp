@@ -545,19 +545,39 @@ Qwen35Config Qwen35Model::parse_config(const Q4ArcFile& file) {
     c.n_q_heads = get_u("attention.head_count", 16);
     c.n_kv_heads = get_u("attention.head_count_kv", 4);
     c.attn_head_dim = get_u("attention.key_length", 256);
-    c.rope_dim = get_u("rope.dimension_count", c.is_qwen3_moe() ? c.attn_head_dim : 64);
+    c.rope_dim = get_u("rope.dimension_count", (c.is_qwen3_moe() || c.is_gpt_oss()) ? c.attn_head_dim : 64);
     c.rope_freq_base = get_f("rope.freq_base", 10000000.0f);
     c.rms_eps = get_f("attention.layer_norm_rms_epsilon", 1e-6f);
-    c.full_attention_interval = c.is_qwen3_moe() ? 1 : get_u("full_attention_interval", 4);
+    c.full_attention_interval = (c.is_qwen3_moe() || c.is_gpt_oss()) ? 1 : get_u("full_attention_interval", 4);
 
-    if (c.is_gemma4() || c.is_qwen3_moe()) {
+    if (c.is_gemma4() || c.is_qwen3_moe() || c.is_gpt_oss()) {
         c.ssm_conv_kernel = 0;
         c.ssm_state_size = 0;
         c.ssm_group_count = 0;
         c.ssm_time_step_rank = 0;
         c.ssm_inner_size = 0;
     }
-    if (c.is_gemma4()) {
+    if (c.is_gpt_oss()) {
+        c.sliding_window = get_u("attention.sliding_window", 128);
+        c.attn_head_dim_swa = c.attn_head_dim;
+        c.n_kv_heads_swa = c.n_kv_heads;
+        c.rope_dim_swa = c.rope_dim;
+        c.rope_freq_base_swa = c.rope_freq_base;
+        // OpenAI GPT-OSS alternating SWA pattern 2 (dense_first=false -> even layers SWA, odd layers Global)
+        c.is_swa_layer.assign(c.n_layers, 0);
+        for (std::size_t i = 0; i < c.n_layers; ++i) {
+            c.is_swa_layer[i] = ((i % 2) == 0) ? 1u : 0u;
+        }
+        if (const auto* st = meta.find(pfx + ".rope.scaling.type"); st && st->is_string() && st->as_string() == "yarn") {
+            c.yarn_factor = get_f("rope.scaling.factor", 1.0f);
+            c.yarn_orig_ctx = get_u("rope.scaling.original_context_length", 4096);
+            c.yarn_beta_fast = get_f("rope.scaling.yarn_beta_fast", 32.0f);
+            c.yarn_beta_slow = get_f("rope.scaling.yarn_beta_slow", 1.0f);
+            if (c.yarn_factor > 1.0f) {
+                c.yarn_mscale = 1.0f + 0.1f * std::log(c.yarn_factor);
+            }
+        }
+    } else if (c.is_gemma4()) {
 
         c.attn_head_dim_swa = get_u("attention.key_length_swa", 256);
         c.rope_dim_swa = get_u("rope.dimension_count_swa", c.attn_head_dim_swa);
@@ -726,6 +746,30 @@ Qwen35Model::Qwen35Model(
     if (cfg_.is_gemma4() && file.has_tensor("rope_freqs.weight")) {
         load_tensor(file, "rope_freqs.weight", rope_freqs_, weight_alloc_kind, tracker);
     }
+    if (cfg_.is_gpt_oss() && cfg_.yarn_factor > 1.0f && cfg_.yarn_orig_ctx > 0) {
+        constexpr float kPi = 3.14159265358979323846f;
+        const std::size_t half_rope = cfg_.rope_dim / 2;
+        const float n_dims = static_cast<float>(cfg_.rope_dim);
+        const float orig_ctx = static_cast<float>(cfg_.yarn_orig_ctx);
+        const float log_base = std::log(cfg_.rope_freq_base);
+        auto corr_dim = [&](float n_rot) {
+            return n_dims * std::log(orig_ctx / (n_rot * 2.0f * kPi)) / (2.0f * log_base);
+        };
+        const float low = std::max(0.0f, std::floor(corr_dim(cfg_.yarn_beta_fast)));
+        const float high = std::min(n_dims - 1.0f, std::ceil(corr_dim(cfg_.yarn_beta_slow)));
+        const float freq_scale = 1.0f / cfg_.yarn_factor;
+        std::vector<float> host_inv_freqs(half_rope);
+        for (std::size_t i = 0; i < half_rope; ++i) {
+            const float extrap = std::pow(cfg_.rope_freq_base, -static_cast<float>(2 * i) / n_dims);
+            const float interp = freq_scale * extrap;
+            const float y = (static_cast<float>(i) - low) / std::max(0.001f, high - low);
+            const float ramp_mix = 1.0f - std::clamp(y, 0.0f, 1.0f);
+            host_inv_freqs[i] = interp * (1.0f - ramp_mix) + extrap * ramp_mix;
+        }
+        yarn_inv_freqs_buf_ = UsmBuffer::allocate(
+            ctx_, half_rope * sizeof(float), AllocKind::Device, tracker, "yarn_inv_freqs");
+        ctx_.queue().memcpy(yarn_inv_freqs_buf_.data(), host_inv_freqs.data(), half_rope * sizeof(float));
+    }
 
     layers_.resize(cfg_.n_layers);
 
@@ -735,6 +779,28 @@ Qwen35Model::Qwen35Model(
         LayerWeights& lw = layers_[l];
         lw.is_full_attn = cfg_.is_full_attention_layer(l);
         const std::string p = "blk." + std::to_string(l) + ".";
+
+        if (cfg_.is_gpt_oss()) {
+            lw.is_swa = cfg_.layer_is_swa(l);
+            load_tensor(file, p + "attn_norm.weight", lw.attn_norm, weight_alloc_kind, tracker);
+            load_tensor(file, p + "post_attention_norm.weight", lw.post_attn_norm, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_q.weight", lw.attn_q, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_q.bias", lw.attn_q_bias, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_k.weight", lw.attn_k, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_k.bias", lw.attn_k_bias, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_v.weight", lw.attn_v, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_v.bias", lw.attn_v_bias, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_output.weight", lw.attn_output, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_output.bias", lw.attn_output_bias, weight_alloc_kind, tracker);
+            load_tensor(file, p + "attn_sinks.weight", lw.attn_sinks, weight_alloc_kind, tracker);
+
+            load_tensor(file, p + "ffn_gate_inp.weight", lw.ffn_gate_inp, weight_alloc_kind, tracker);
+            load_tensor(file, p + "ffn_gate_inp.bias", lw.ffn_gate_inp_bias, weight_alloc_kind, tracker);
+            load_tensor(file, p + "ffn_gate_exps.bias", lw.ffn_gate_exps_bias, weight_alloc_kind, tracker);
+            load_tensor(file, p + "ffn_up_exps.bias", lw.ffn_up_exps_bias, weight_alloc_kind, tracker);
+            load_tensor(file, p + "ffn_down_exps.bias", lw.ffn_down_exps_bias, weight_alloc_kind, tracker);
+            continue;
+        }
 
         if (cfg_.is_gemma4()) {
             lw.is_swa = cfg_.layer_is_swa(l);
@@ -973,13 +1039,13 @@ Qwen35Model::Qwen35Model(
     // Pre-allocate reusable activation scratch buffers (zero heap alloc during inference!)
     const std::size_t M = max_prefill_chunk_;
     const std::size_t max_head_dim = std::max(cfg_.attn_head_dim, cfg_.attn_head_dim_swa);
-    const std::size_t q_gate_dim = (cfg_.is_gemma4() || cfg_.is_qwen3_moe())
+    const std::size_t q_gate_dim = (cfg_.is_gemma4() || cfg_.is_qwen3_moe() || cfg_.is_gpt_oss())
         ? (cfg_.n_q_heads * max_head_dim)
         : (cfg_.n_q_heads * 2 * cfg_.attn_head_dim);
     const std::size_t kv_dim = std::max(
         cfg_.n_kv_heads * cfg_.attn_head_dim,
         cfg_.n_kv_heads_swa * cfg_.attn_head_dim_swa);
-    const std::size_t ssm_qkv_dim = (cfg_.is_gemma4() || cfg_.is_qwen3_moe())
+    const std::size_t ssm_qkv_dim = (cfg_.is_gemma4() || cfg_.is_qwen3_moe() || cfg_.is_gpt_oss())
         ? 0
         : (2 * cfg_.ssm_group_count * cfg_.ssm_state_size + cfg_.ssm_inner_size);
     const std::size_t attn_out_dim =
@@ -998,7 +1064,7 @@ Qwen35Model::Qwen35Model(
     x_norm_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.hidden_size * sizeof(float), AllocKind::Device, tracker, "x_norm");
     q_or_qkv_buf_ = UsmBuffer::allocate(
         ctx_, M * std::max(q_gate_dim, ssm_qkv_dim) * sizeof(float), AllocKind::Device, tracker, "q_qkv");
-    if (!cfg_.is_gemma4() && !cfg_.is_qwen3_moe()) {
+    if (!cfg_.is_gemma4() && !cfg_.is_qwen3_moe() && !cfg_.is_gpt_oss()) {
         qkv_conv_buf_ = UsmBuffer::allocate(ctx_, M * ssm_qkv_dim * sizeof(float), AllocKind::Device, tracker, "qkv_conv");
         alpha_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.ssm_time_step_rank * sizeof(float), AllocKind::Device, tracker, "alpha");
         beta_buf_ = UsmBuffer::allocate(ctx_, M * cfg_.ssm_time_step_rank * sizeof(float), AllocKind::Device, tracker, "beta");
@@ -1158,6 +1224,10 @@ void Qwen35Model::forward_chunk(
     const std::int32_t* mrope_pos_override) {
     if (cfg_.is_gemma4()) {
         forward_chunk_gemma4(token_ids, M, state, compute_logits, all_token_logits);
+        return;
+    }
+    if (cfg_.is_gpt_oss()) {
+        forward_chunk_gpt_oss(token_ids, M, state, compute_logits, all_token_logits);
         return;
     }
     sycl::queue& q = ctx_.queue();
@@ -2166,6 +2236,178 @@ void Qwen35Model::forward_chunk_gemma4(
         std::ostringstream ps;
         ps << "Gemma4 M=" << M << " | Attn=" << prof_attn_ms << "ms | ShMLP=" << prof_mlp_ms
            << "ms | MoE=" << prof_moe_ms << "ms | LMHead=" << lm_ms << "ms";
+        log_msg(LogLevel::Info, "profile", ps.str());
+    }
+}
+
+void Qwen35Model::forward_chunk_gpt_oss(
+    const std::int32_t* token_ids,
+    std::size_t M,
+    HybridSequenceState& state,
+    bool compute_logits,
+    bool all_token_logits) {
+    sycl::queue& q = ctx_.queue();
+    const std::size_t start_pos = state.seq_len();
+    if (start_pos + M > state.config().max_seq_len) {
+        throw std::runtime_error("Sequence length exceeds HybridSequenceState max_seq_len.");
+    }
+
+    auto* tok_ptr = tok_ids_buf_.as<std::int32_t>();
+    auto* pos_ptr = pos_buf_.as<std::int32_t>();
+    for (std::size_t t = 0; t < M; ++t) {
+        tok_ptr[t] = token_ids[t];
+        pos_ptr[t] = static_cast<std::int32_t>(start_pos + t);
+    }
+
+    float* x = x_buf_.as<float>();
+    float* x_norm = x_norm_buf_.as<float>();
+    float* q_buf = q_or_qkv_buf_.as<float>();
+    float* kv_buf = kv_or_z_buf_.as<float>();
+    float* attn_out = attn_out_buf_.as<float>();
+
+    const std::size_t H = cfg_.hidden_size;
+    const std::size_t n_q_heads = cfg_.n_q_heads;
+    const std::size_t n_kv_heads = cfg_.n_kv_heads;
+    const std::size_t head_dim = cfg_.attn_head_dim;
+    const std::size_t q_dim = n_q_heads * head_dim;
+    const std::size_t kv_dim = n_kv_heads * head_dim;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const float* yarn_inv_freqs =
+        yarn_inv_freqs_buf_.valid() ? yarn_inv_freqs_buf_.as<float>() : nullptr;
+    const float yarn_mscale = cfg_.yarn_mscale;
+    const std::size_t top_k = cfg_.expert_used_count;
+    const std::size_t inter = cfg_.expert_ffn_size;
+    const std::size_t n_experts = cfg_.expert_count;
+
+    // 1. Token embeddings -> x[M, H]
+    if (token_embd_mmap_) {
+        float* host_x = embd_host_buf_.as<float>();
+        embedding_lookup_mmap_cpu(token_ids, token_embd_, host_x, M, H);
+        q.memcpy(x, host_x, M * H * sizeof(float));
+    } else {
+        embedding_lookup_f32(q, tok_ptr, token_embd_, x, M, H);
+    }
+
+    static const bool do_profile = env_flag_set("IEARC_PROFILE");
+    double prof_attn_ms = 0.0, prof_moe_ms = 0.0;
+    auto prof_mark = [&]() {
+        q.wait_and_throw();
+        return std::chrono::steady_clock::now();
+    };
+    auto prof_dt = [](auto t0, auto t1) {
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
+        const LayerWeights& lw = layers_[l];
+        const auto t_a0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
+
+        // 1. Pre-Attention RMSNorm (standard weight, offset = 0.0f, eps = 1e-5)
+        kernels::rmsnorm_f32(q, x, lw.attn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps, 0.0f);
+
+        // 2. Q / K / V projections + biases
+        float* k_buf = kv_buf;
+        float* v_buf = kv_buf + M * kv_dim;
+        linear_f32(q, x_norm, lw.attn_q, q_buf, M, q_dim, H);
+        kernels::add_bias_f32(q, q_buf, lw.attn_q_bias.ptr<float>(), M, q_dim);
+        linear_f32(q, x_norm, lw.attn_k, k_buf, M, kv_dim, H);
+        kernels::add_bias_f32(q, k_buf, lw.attn_k_bias.ptr<float>(), M, kv_dim);
+        linear_f32(q, x_norm, lw.attn_v, v_buf, M, kv_dim, H);
+        kernels::add_bias_f32(q, v_buf, lw.attn_v_bias.ptr<float>(), M, kv_dim);
+
+        // 3. YaRN NeoX RoPE (no Q/K RMSNorm!) + FP16 KV Cache write (ring buffer on SWA layers)
+        const std::size_t swa_w = lw.is_swa ? cfg_.sliding_window : 0;
+        const std::size_t kv_ring = lw.is_swa ? state.config().swa_ring_size : 0;
+        kernels::partial_rope_f32(
+            q, q_buf, /*head_norm_w=*/nullptr, q_buf, pos_ptr,
+            M, n_q_heads, head_dim, cfg_.rope_dim, cfg_.rope_freq_base,
+            cfg_.rms_eps, 0.0f, head_dim, nullptr, nullptr, yarn_inv_freqs, yarn_mscale);
+        kernels::rope_and_kv_write_fp16(
+            q, k_buf, v_buf, /*k_norm_w=*/nullptr,
+            state.k_cache(l), state.v_cache(l), pos_ptr,
+            M, n_kv_heads, head_dim, cfg_.rope_dim, cfg_.rope_freq_base,
+            cfg_.rms_eps, 0.0f, nullptr, nullptr, /*v_weightless_norm=*/false,
+            kv_ring, yarn_inv_freqs, yarn_mscale);
+
+        // 4. Causal GQA Attention with Alternating SWA (W=128) + Learned Per-Head Sinks
+        kernels::attention_gqa_causal_f32(
+            q, q_buf, /*out_gate=*/nullptr, state.k_cache(l), state.v_cache(l), attn_out,
+            pos_ptr, M, n_q_heads, n_kv_heads, head_dim, attn_scale,
+            head_dim, 0, &flash_scratch_, start_pos + M,
+            nullptr, nullptr, 0, 4, swa_w, kv_ring, lw.attn_sinks.ptr<float>());
+
+        // 5. Output projection + residual + wo_bias -> x
+        linear_f32(q, attn_out, lw.attn_output, x, M, H, q_dim, /*residual=*/x);
+        kernels::add_bias_f32(q, x, lw.attn_output_bias.ptr<float>(), M, H);
+        if (do_profile) prof_attn_ms += prof_dt(t_a0, prof_mark());
+
+        // 6. Post-Attention RMSNorm + GPT-OSS MoE (Router bias -> Top-4 -> Softmax -> Clamped OAI SwiGLU + Biases)
+        const auto t_m0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
+        kernels::rmsnorm_f32(q, x, lw.post_attn_norm.ptr<float>(), x_norm, M, H, cfg_.rms_eps, 0.0f);
+
+        auto* topk_ids = moe_topk_ids_.as<std::int32_t>();
+        auto* topk_w = moe_topk_weights_.as<float>();
+        auto* moe_mid = moe_mid_buf_.as<float>();
+        kernels::moe_router_topk_f32(
+            q, x_norm, lw.ffn_gate_inp.ptr<float>(), topk_ids, topk_w,
+            M, H, n_experts, top_k, /*norm_topk_prob=*/false,
+            moe_router_logits_.as<float>(), /*per_expert_scale=*/nullptr,
+            lw.ffn_gate_inp_bias.ptr<float>(), /*softmax_after_topk=*/true);
+
+        const float* bg = lw.ffn_gate_exps_bias.ptr<float>();
+        const float* bu = lw.ffn_up_exps_bias.ptr<float>();
+        const float* bd = lw.ffn_down_exps_bias.ptr<float>();
+
+        if (!lw.moe_mmap_backed) {
+            if (M >= 4) {
+                kernels::moe_group_tokens_by_expert(q, topk_ids, M, top_k, n_experts, moe_grouped_scratch_);
+                kernels::moe_grouped_gate_up_swiglu_q4_arc_f32(
+                    q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps, moe_grouped_scratch_,
+                    moe_mid, M, top_k, n_experts, inter, H,
+                    /*use_geglu=*/false, /*use_oai_swiglu=*/true, bg, bu);
+                kernels::moe_grouped_down_scatter_q4_arc_f32(
+                    q, moe_mid, lw.ffn_down_exps, topk_w, moe_grouped_scratch_,
+                    x, M, top_k, n_experts, H, inter, /*residual=*/x, bd);
+            } else {
+                kernels::moe_gate_up_swiglu_q4_arc_f32(
+                    q, x_norm, lw.ffn_gate_exps, lw.ffn_up_exps, topk_ids,
+                    moe_mid, M, top_k, inter, H,
+                    /*use_geglu=*/false, /*use_oai_swiglu=*/true, bg, bu);
+                kernels::moe_down_accumulate_q4_arc_f32(
+                    q, moe_mid, lw.ffn_down_exps, topk_ids, topk_w,
+                    x, M, top_k, H, inter, /*residual=*/x, bd);
+            }
+        } else {
+            // Host fallback if run on <12 GiB VRAM GPUs
+            throw std::runtime_error("GPT-OSS-20B requires GPU-resident MoE weights (~11.2 GiB VRAM).");
+        }
+        if (do_profile) prof_moe_ms += prof_dt(t_m0, prof_mark());
+    }
+
+    state.advance(M);
+
+    // Final RMSNorm + LM Head
+    const auto t_lm0 = do_profile ? prof_mark() : std::chrono::steady_clock::time_point{};
+    if (compute_logits) {
+        float* last_h = last_hidden_buf_.as<float>();
+        if (all_token_logits && M > 1) {
+            kernels::rmsnorm_f32(q, x, output_norm_.ptr<float>(), last_h, M, H, cfg_.rms_eps, 0.0f);
+            linear_f32(q, last_h, output_w_, logits_buf_.as<float>(), M, cfg_.vocab_size, H);
+        } else {
+            const float* x_last = x + (M - 1) * H;
+            kernels::rmsnorm_f32(q, x_last, output_norm_.ptr<float>(), last_h, 1, H, cfg_.rms_eps, 0.0f);
+            linear_f32(q, last_h, output_w_, logits_buf_.as<float>(), 1, cfg_.vocab_size, H);
+        }
+    }
+
+    if (do_profile || !compute_logits) {
+        q.wait_and_throw();
+    }
+    if (do_profile) {
+        const double lm_ms = prof_dt(t_lm0, std::chrono::steady_clock::now());
+        std::ostringstream ps;
+        ps << "GPT-OSS M=" << M << " | Attn=" << prof_attn_ms << "ms | MoE=" << prof_moe_ms
+           << "ms | LMHead=" << lm_ms << "ms";
         log_msg(LogLevel::Info, "profile", ps.str());
     }
 }

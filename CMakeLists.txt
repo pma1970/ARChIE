@@ -198,4 +198,10 @@ if(IEARC_BUILD_TESTS)
     )
     target_link_libraries(test_gemma4_kernels PRIVATE iearc_model)
     add_test(NAME test_gemma4_kernels COMMAND test_gemma4_kernels)
+
+    add_executable(test_gpt_oss_kernels
+        tests/test_gpt_oss_kernels.cpp
+    )
+    target_link_libraries(test_gpt_oss_kernels PRIVATE iearc_server_lib)
+    add_test(NAME test_gpt_oss_kernels COMMAND test_gpt_oss_kernels)
 endif()

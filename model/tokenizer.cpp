@@ -23,9 +23,9 @@ std::size_t utf8_char_len(unsigned char c) {
     return 1;
 }
 
-// Exact fast C++ implementation of Qwen's official GPT-2/cl100k pre-tokenizer regex:
-//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-std::vector<std::string_view> pretokenize_qwen(std::string_view text) {
+// Exact fast C++ implementation of Qwen's GPT-2/cl100k pre-tokenizer regex
+// (and OpenAI gpt-4o / o200k_base when group_digits_3=true -> \p{N}{1,3}):
+std::vector<std::string_view> pretokenize_qwen(std::string_view text, bool group_digits_3 = false) {
     std::vector<std::string_view> pieces;
     const std::size_t n = text.size();
     std::size_t i = 0;
@@ -82,10 +82,19 @@ std::vector<std::string_view> pretokenize_qwen(std::string_view text) {
             continue;
         }
 
-        // 3) Single digit: \p{N}
+        // 3) Digits: \p{N} (Qwen) or \p{N}{1,3} (OpenAI gpt-4o / o200k_base)
         if (is_digit(c)) {
-            ++i;
-            pieces.push_back(text.substr(start, 1));
+            if (group_digits_3) {
+                int cnt = 0;
+                while (i < n && cnt < 3 && is_digit(static_cast<unsigned char>(text[i]))) {
+                    ++i;
+                    ++cnt;
+                }
+                pieces.push_back(text.substr(start, i - start));
+            } else {
+                ++i;
+                pieces.push_back(text.substr(start, 1));
+            }
             continue;
         }
 
@@ -176,6 +185,9 @@ BpeTokenizer BpeTokenizer::from_json(std::string_view tokenizer_json) {
     if (const auto* mdl = root.find("model"); mdl && mdl->is_string()) {
         tok.is_gemma4_ = (mdl->as_string() == "gemma4");
     }
+    if (const auto* pre = root.find("pre"); pre && pre->is_string()) {
+        tok.is_gpt4o_ = (pre->as_string() == "gpt-4o");
+    }
     if (const auto* bos = root.find("bos_token_id"); bos && bos->is_number()) {
         tok.bos_token_id_ = static_cast<std::int32_t>(bos->as_int());
     }
@@ -224,6 +236,9 @@ BpeTokenizer BpeTokenizer::from_json(std::string_view tokenizer_json) {
     if (auto it = tok.token_to_id_.find("<|im_end|>"); it != tok.token_to_id_.end()) {
         tok.im_end_token_id_ = it->second;
     }
+    if (auto it = tok.token_to_id_.find("<|call|>"); it != tok.token_to_id_.end()) {
+        tok.call_token_id_ = it->second;
+    }
     if (tok.is_gemma4_) {
         if (tok.eot_token_id_ < 0) {
             if (auto it = tok.token_to_id_.find("<turn|>"); it != tok.token_to_id_.end()) {
@@ -267,7 +282,8 @@ bool BpeTokenizer::is_eos(std::int32_t id) const noexcept {
     return id == eos_token_id_ ||
            (im_end_token_id_ >= 0 && id == im_end_token_id_) ||
            (eot_token_id_ >= 0 && id == eot_token_id_) ||
-           (tool_response_token_id_ >= 0 && id == tool_response_token_id_);
+           (tool_response_token_id_ >= 0 && id == tool_response_token_id_) ||
+           (call_token_id_ >= 0 && id == call_token_id_);
 }
 
 std::string BpeTokenizer::bytes_to_bpe_str(std::string_view raw_bytes) const {
@@ -524,7 +540,7 @@ std::vector<std::int32_t> BpeTokenizer::encode(std::string_view text, bool parse
         if (is_gemma4_) {
             encode_gemma4_span(span, out);
         } else {
-            for (const auto piece : pretokenize_qwen(span)) {
+            for (const auto piece : pretokenize_qwen(span, is_gpt4o_)) {
                 encode_bpe_piece(piece, out);
             }
         }
@@ -639,6 +655,32 @@ std::string BpeTokenizer::format_gemma4_chat(
     s.append("<turn|>\n<|turn>model\n");
     if (!enable_thinking) {
         s.append("<|channel>thought\n<channel|>");
+    }
+    return s;
+}
+
+std::string BpeTokenizer::format_gpt_oss_chat(
+    std::string_view system_prompt,
+    std::string_view user_prompt,
+    std::string_view reasoning_effort) {
+    const std::string_view eff = reasoning_effort.empty() ? std::string_view("medium") : reasoning_effort;
+    std::string s;
+    s.append("<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n"
+             "Knowledge cutoff: 2024-06\n"
+             "Current date: 2026-12-22\n\n"
+             "Reasoning: ");
+    s.append(eff == "off" ? std::string_view("low") : eff);
+    s.append("\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|>");
+    if (!system_prompt.empty()) {
+        s.append("<|start|>developer<|message|># Instructions\n\n");
+        s.append(system_prompt);
+        s.append("<|end|>");
+    }
+    s.append("<|start|>user<|message|>");
+    s.append(user_prompt);
+    s.append("<|end|><|start|>assistant");
+    if (eff == "off") {
+        s.append("<|channel|>final<|message|>");
     }
     return s;
 }

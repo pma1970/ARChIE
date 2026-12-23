@@ -36,7 +36,9 @@ sycl::event partial_rope_f32(
     float norm_weight_offset = 0.0f,
     std::size_t head_stride = 0,
     const std::int32_t* pos_mrope = nullptr,   // optional [n_tokens, 3] (t, h, w) IMRoPE coordinates
-    const float* rope_freqs = nullptr);        // optional [rope_dim/2] inverse frequency divisors (Gemma4)
+    const float* rope_freqs = nullptr,         // optional [rope_dim/2] inverse frequency divisors (Gemma4)
+    const float* rope_inv_freqs = nullptr,     // optional [rope_dim/2] precomputed inv_freq (e.g. YaRN)
+    float rope_mscale = 1.0f);                 // optional YaRN cos/sin magnitude scale
 
 // Fused K-RMSNorm (optional) + Partial/Proportional NeoX RoPE + optional V-RMSNorm + Direct FP16 KV-Cache write.
 // K_in, V_in: [n_tokens, n_kv_heads, head_dim] (FP32)
@@ -59,7 +61,9 @@ sycl::event rope_and_kv_write_fp16(
     const std::int32_t* pos_mrope = nullptr,   // optional [n_tokens, 3] (t, h, w) IMRoPE coordinates
     const float* rope_freqs = nullptr,         // optional [rope_dim/2] inverse frequency divisors (Gemma4)
     bool v_weightless_norm = false,            // Gemma4: per-head weightless RMSNorm on V before cache write
-    std::size_t kv_ring_size = 0);             // >0: ring-buffer slot = pos % kv_ring_size (SWA layers)
+    std::size_t kv_ring_size = 0,              // >0: ring-buffer slot = pos % kv_ring_size (SWA layers)
+    const float* rope_inv_freqs = nullptr,     // optional [rope_dim/2] precomputed inv_freq (e.g. YaRN)
+    float rope_mscale = 1.0f);                 // optional YaRN cos/sin magnitude scale
 
 // SwiGLU: out[i] = silu(gate[i]) * up[i]
 sycl::event swiglu_f32(
@@ -84,6 +88,14 @@ sycl::event add_residual_f32(
     const float* b,
     float* out,
     std::size_t n);
+
+// In-place broadcast bias add: y[m * N + n] += bias[n]
+sycl::event add_bias_f32(
+    sycl::queue& q,
+    float* y,
+    const float* bias,
+    std::size_t M,
+    std::size_t N);
 
 // Scalar multiply: out[i] = x[i] * scalar (in-place safe)
 sycl::event scale_f32(

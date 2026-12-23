@@ -52,6 +52,7 @@ sycl::event attention_gqa_causal_f32(
     std::size_t qsa_n_top_blocks = 0,
     std::size_t qsa_kpool = 4,
     std::size_t sliding_window = 0,                 // >0: attend only to [max(0, pos+1-W), pos]
-    std::size_t kv_ring_size = 0);                  // >0: KV cache indexed by (pos % kv_ring_size)
+    std::size_t kv_ring_size = 0,                   // >0: KV cache indexed by (pos % kv_ring_size)
+    const float* attn_sinks = nullptr);             // optional [n_q_heads] learned softmax sinks (GPT-OSS)
 
 }  // namespace iearc::kernels

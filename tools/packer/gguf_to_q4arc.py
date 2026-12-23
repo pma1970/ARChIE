@@ -64,6 +64,7 @@ GGUF_VALUE_TYPES = {
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q4_0 = 2
+GGML_TYPE_Q5_0 = 6
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q4_K = 12
 GGML_TYPE_Q5_K = 13
@@ -73,10 +74,16 @@ GGML_TYPE_IQ4_NL = 20
 GGML_TYPE_IQ3_S = 21
 GGML_TYPE_IQ2_S = 22
 GGML_TYPE_BF16 = 30
+GGML_TYPE_MXFP4 = 39
 
 IQ4_NL_LUT = [
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113,
+]
+
+MXFP4_LUT = [
+    0,  1,  2,  3,  4,  6,  8,  12,
+    0, -1, -2, -3, -4, -6, -8, -12,
 ]
 
 
@@ -354,6 +361,12 @@ def _ggml_tensor_nbytes(ggml_type: int, numel: int) -> int:
     if ggml_type in (GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL):
         assert numel % 32 == 0
         return (numel // 32) * 18  # 2B fp16 scale + 16B nibbles
+    if ggml_type == GGML_TYPE_Q5_0:
+        assert numel % 32 == 0
+        return (numel // 32) * 22  # 2B fp16 scale + 4B qh + 16B nibbles
+    if ggml_type == GGML_TYPE_MXFP4:
+        assert numel % 32 == 0
+        return (numel // 32) * 17  # 1B E8M0 scale + 16B nibbles
     if ggml_type == GGML_TYPE_Q4_K:
         assert numel % 256 == 0
         return (numel // 256) * 144
@@ -409,6 +422,35 @@ def _decode_ggml_to_f32_numpy(raw: bytes, ggml_type: int, numel: int) -> Any:
         hi = ((qs >> 4) & 0x0F).astype(np.int32) - 8
         vals = np.concatenate([lo, hi], axis=1).astype(np.float32)
         return (vals * blocks["d"].astype(np.float32)[:, None]).reshape(-1)
+    if ggml_type == GGML_TYPE_Q5_0:
+        nb = numel // 32
+        blk_dt = np.dtype([("d", "<f2"), ("qh", "<u4"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=blk_dt, count=nb)
+        d = blocks["d"].astype(np.float32)[:, None]
+        qh = blocks["qh"][:, None]  # [nb, 1] uint32
+        qs = blocks["qs"]           # [nb, 16] uint8
+        j_lo = np.arange(16, dtype=np.uint32)[None, :]
+        j_hi = np.arange(16, 32, dtype=np.uint32)[None, :]
+        xh_0 = (((qh >> j_lo) & 1) << 4).astype(np.int32)
+        xh_1 = (((qh >> j_hi) & 1) << 4).astype(np.int32)
+        lo = ((qs & 0x0F).astype(np.int32) | xh_0) - 16
+        hi = (((qs >> 4) & 0x0F).astype(np.int32) | xh_1) - 16
+        vals = np.concatenate([lo, hi], axis=1).astype(np.float32)
+        return (vals * d).reshape(-1)
+    if ggml_type == GGML_TYPE_MXFP4:
+        nb = numel // 32
+        blk_dt = np.dtype([("e", "u1"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=blk_dt, count=nb)
+        e = blocks["e"].astype(np.uint32)
+        # Exact ggml_e8m0_to_fp32_half: e < 2 -> 0x00200000 << e, else (e - 1) << 23
+        bits = np.where(e < 2, np.uint32(0x00200000) << e, (e - np.uint32(1)) << np.uint32(23)).astype(np.uint32)
+        d = bits.view(np.float32)[:, None]
+        lut = np.asarray(MXFP4_LUT, dtype=np.float32)
+        qs = blocks["qs"]
+        lo = lut[qs & 0x0F]
+        hi = lut[(qs >> 4) & 0x0F]
+        vals = np.concatenate([lo, hi], axis=1)
+        return (vals * d).reshape(-1)
     if ggml_type == GGML_TYPE_IQ4_NL:
         nb = numel // 32
         blk_dt = np.dtype([("d", "<f2"), ("qs", "u1", (16,))])
@@ -557,9 +599,11 @@ def _should_quantize_tensor(name: str, shape: list[int], group_size: int) -> boo
         return False
     if shape[-1] % group_size != 0:
         return False
-    # Keep norms, conv1d, SSM small vectors, scales, rope_freqs, and MoE router gates in F32
+    # Keep norms, biases, attention sinks, conv1d, SSM small vectors, scales, rope_freqs, and MoE router gates in F32
     keep_f32_substrings = (
         "norm",
+        ".bias",
+        "attn_sinks",
         "conv1d",
         "ssm_a",
         "ssm_dt",
@@ -731,6 +775,11 @@ def convert_gguf_to_q4arc(
                     out_dt = DTYPE_Q4_ARC_G128
                     sc_off = align_up(numel // 2, ALIGNMENT)
                     out_nbytes = align_up(sc_off + (numel // 128) * 2, ALIGNMENT)
+                elif len(shape) == 3 and "_exps." in name and (shape[-1] % 32 == 0):
+                    # Dimensions like GPT-OSS hidden=2880 are divisible by 32 but not 128 -> pack 3D experts in Q4_ARC_G32
+                    out_dt = DTYPE_Q4_ARC_G32
+                    sc_off = align_up(numel // 2, ALIGNMENT)
+                    out_nbytes = align_up(sc_off + (numel // 32) * 2, ALIGNMENT)
                 else:
                     out_dt = DTYPE_Q8_ARC_G32
                     sc_off = align_up(numel, ALIGNMENT)

@@ -514,6 +514,287 @@ RenderedChatPrompt render_gemma4_chat_prompt(
     return res;
 }
 
+// ===== OpenAI GPT-OSS Harmony Template Helpers (exact match with gpt-oss chat_template) =====
+
+std::string render_harmony_ts_type(const json::Value& spec) {
+    if (!spec.is_object()) return "any";
+    const auto* tv = spec.find("type");
+    const bool nullable = (spec.find("nullable") && spec.find("nullable")->is_bool() && spec.find("nullable")->as_bool());
+    std::string out = "any";
+    if (tv && tv->is_string()) {
+        const std::string& t = tv->as_string();
+        if (t == "string") {
+            if (const auto* ev = spec.find("enum"); ev && ev->is_array() && !ev->as_array().empty()) {
+                out.clear();
+                for (std::size_t i = 0; i < ev->as_array().size(); ++i) {
+                    if (i > 0) out.append(" | ");
+                    out.push_back('"');
+                    if (ev->as_array()[i].is_string()) out.append(ev->as_array()[i].as_string());
+                    else out.append(json::stringify(ev->as_array()[i]));
+                    out.push_back('"');
+                }
+                return out;
+            }
+            out = "string";
+        } else if (t == "number" || t == "integer") {
+            out = "number";
+        } else if (t == "boolean") {
+            out = "boolean";
+        } else if (t == "array") {
+            if (const auto* items = spec.find("items"); items && items->is_object()) {
+                const std::string inner = render_harmony_ts_type(*items);
+                out = (inner.size() > 50) ? "any[]" : (inner + "[]");
+            } else {
+                out = "any[]";
+            }
+        } else if (t == "object") {
+            if (const auto* props = spec.find("properties"); props && props->is_object() && !props->as_object().empty()) {
+                out = "{ ";
+                std::vector<std::string> req;
+                if (const auto* rv = spec.find("required"); rv && rv->is_array()) {
+                    for (const auto& r : rv->as_array()) {
+                        if (r.is_string()) req.push_back(r.as_string());
+                    }
+                }
+                bool first = true;
+                for (const auto& [k, v] : props->as_object()) {
+                    if (!first) out.append(", ");
+                    first = false;
+                    out.append(k);
+                    if (std::find(req.begin(), req.end(), k) == req.end()) out.push_back('?');
+                    out.append(": ");
+                    out.append(render_harmony_ts_type(v));
+                }
+                out.append(" }");
+            } else {
+                out = "object";
+            }
+        }
+    } else if (tv && tv->is_array() && !tv->as_array().empty()) {
+        out.clear();
+        for (std::size_t i = 0; i < tv->as_array().size(); ++i) {
+            if (i > 0) out.append(" | ");
+            if (tv->as_array()[i].is_string()) out.append(tv->as_array()[i].as_string());
+        }
+    }
+    if (nullable && out.find("null") == std::string::npos) {
+        out.append(" | null");
+    }
+    return out;
+}
+
+void append_harmony_tools_namespace(std::string& p, const json::Array& tools) {
+    p.append("## functions\n\nnamespace functions {\n\n");
+    for (const auto& tool : tools) {
+        const json::Value* fn = tool.find("function");
+        const json::Value& t = (fn && fn->is_object()) ? *fn : tool;
+        const auto* name_v = t.find("name");
+        if (!name_v || !name_v->is_string()) continue;
+        if (const auto* desc = t.find("description"); desc && desc->is_string() && !desc->as_string().empty()) {
+            std::string d = trim_copy(desc->as_string());
+            for (char& ch : d) {
+                if (ch == '\n' || ch == '\r') ch = ' ';
+            }
+            p.append("// ");
+            p.append(d);
+            p.push_back('\n');
+        }
+        p.append("type ");
+        p.append(name_v->as_string());
+        p.append(" = ");
+        const auto* params = t.find("parameters");
+        const auto* props = (params && params->is_object()) ? params->find("properties") : nullptr;
+        if (props && props->is_object() && !props->as_object().empty()) {
+            std::vector<std::string> req;
+            if (const auto* rv = params->find("required"); rv && rv->is_array()) {
+                for (const auto& r : rv->as_array()) {
+                    if (r.is_string()) req.push_back(r.as_string());
+                }
+            }
+            p.append("(_: {\n");
+            for (const auto& [pname, pspec] : props->as_object()) {
+                if (pspec.is_object()) {
+                    if (const auto* pd = pspec.find("description"); pd && pd->is_string() && !pd->as_string().empty()) {
+                        std::string ds = trim_copy(pd->as_string());
+                        for (char& ch : ds) {
+                            if (ch == '\n' || ch == '\r') ch = ' ';
+                        }
+                        p.append("// ");
+                        p.append(ds);
+                        p.push_back('\n');
+                    }
+                }
+                p.append(pname);
+                if (std::find(req.begin(), req.end(), pname) == req.end()) {
+                    p.push_back('?');
+                }
+                p.append(": ");
+                p.append(render_harmony_ts_type(pspec));
+                if (pspec.is_object()) {
+                    if (const auto* dv = pspec.find("default"); dv && !dv->is_null()) {
+                        p.append(", // default: ");
+                        p.append(json::stringify(*dv));
+                    }
+                }
+                p.append(",\n");
+            }
+            p.append("}) => any;\n\n");
+        } else {
+            p.append("() => any;\n\n");
+        }
+    }
+    p.append("} // namespace functions");
+}
+
+RenderedChatPrompt render_gpt_oss_chat_prompt(
+    const std::vector<json::Value>& msgs,
+    const json::Value* tools_v,
+    bool has_tools,
+    bool enable_thinking,
+    const std::string& resolved_effort,
+    const std::string& first_sys,
+    std::size_t start_idx) {
+    RenderedChatPrompt res;
+    std::string& p = res.full_prompt;
+
+    const std::string harmony_effort =
+        (resolved_effort == "low" || resolved_effort == "medium" || resolved_effort == "high")
+            ? resolved_effort
+            : (enable_thinking ? "medium" : "low");
+
+    p.append("<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n"
+             "Knowledge cutoff: 2024-06\n"
+             "Current date: 2026-12-22\n\n"
+             "Reasoning: ");
+    p.append(harmony_effort);
+    p.append("\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.");
+    if (has_tools) {
+        p.append("\nCalls to these tools must go to the commentary channel: 'functions'.");
+    }
+    p.append("<|end|>");
+
+    if (!first_sys.empty() || has_tools) {
+        p.append("<|start|>developer<|message|>");
+        if (!first_sys.empty()) {
+            p.append("# Instructions\n\n");
+            p.append(first_sys);
+        }
+        if (has_tools) {
+            if (!first_sys.empty()) p.append("\n\n");
+            p.append("# Tools\n\n");
+            append_harmony_tools_namespace(p, tools_v->as_array());
+        }
+        p.append("<|end|>");
+    }
+    res.system_prefix = p;
+
+    std::string last_tool_name;
+    std::vector<std::pair<std::string, std::string>> call_id_to_name;
+
+    for (std::size_t i = start_idx; i < msgs.size(); ++i) {
+        if (!msgs[i].is_object()) continue;
+        const auto* role_v = msgs[i].find("role");
+        if (!role_v || !role_v->is_string()) continue;
+        const std::string& role = role_v->as_string();
+        const std::string content = extract_content_text(msgs[i].find("content"));
+
+        if (role == "system" || role == "developer") {
+            p.append("<|start|>developer<|message|>");
+            p.append(content);
+            p.append("<|end|>");
+        } else if (role == "user") {
+            p.append("<|start|>user<|message|>");
+            p.append(content);
+            p.append("<|end|>");
+        } else if (role == "assistant") {
+            const auto* tcs = msgs[i].find("tool_calls");
+            if (tcs && tcs->is_array() && !tcs->as_array().empty()) {
+                // Retain analysis CoT before tool call only if no later non-tool assistant final turn exists
+                bool future_final = false;
+                for (std::size_t j = i + 1; j < msgs.size(); ++j) {
+                    if (!msgs[j].is_object()) continue;
+                    const auto* jr = msgs[j].find("role");
+                    const auto* jtcs = msgs[j].find("tool_calls");
+                    if (jr && jr->is_string() && jr->as_string() == "assistant" &&
+                        (!jtcs || !jtcs->is_array() || jtcs->as_array().empty())) {
+                        future_final = true;
+                        break;
+                    }
+                }
+                std::string reasoning_txt;
+                if (const auto* rv = msgs[i].find("reasoning_content"); rv && rv->is_string()) {
+                    reasoning_txt = rv->as_string();
+                } else if (const auto* tv = msgs[i].find("thinking"); tv && tv->is_string()) {
+                    reasoning_txt = tv->as_string();
+                }
+                if (!future_final) {
+                    const std::string& analysis_body = !reasoning_txt.empty() ? reasoning_txt : content;
+                    if (!analysis_body.empty()) {
+                        p.append("<|start|>assistant<|channel|>analysis<|message|>");
+                        p.append(analysis_body);
+                        p.append("<|end|>");
+                    }
+                }
+                for (const auto& tc_val : tcs->as_array()) {
+                    const json::Value* fn = tc_val.find("function");
+                    const json::Value& target = (fn && fn->is_object()) ? *fn : tc_val;
+                    const auto* name_v = target.find("name");
+                    if (!name_v || !name_v->is_string()) continue;
+                    const std::string& fn_name = name_v->as_string();
+                    last_tool_name = fn_name;
+                    if (const auto* idv = tc_val.find("id"); idv && idv->is_string()) {
+                        call_id_to_name.emplace_back(idv->as_string(), fn_name);
+                    }
+                    p.append("<|start|>assistant to=functions.");
+                    p.append(fn_name);
+                    p.append("<|channel|>commentary json<|message|>");
+                    if (const auto* av = target.find("arguments")) {
+                        if (av->is_string()) p.append(av->as_string());
+                        else p.append(json::stringify(*av));
+                    } else {
+                        p.append("{}");
+                    }
+                    p.append("<|call|>");
+                }
+            } else {
+                p.append("<|start|>assistant<|channel|>final<|message|>");
+                p.append(content);
+                p.append("<|end|>");
+                last_tool_name.clear();
+            }
+        } else if (role == "tool") {
+            std::string tname;
+            if (const auto* nv = msgs[i].find("name"); nv && nv->is_string() && !nv->as_string().empty()) {
+                tname = nv->as_string();
+            }
+            if (tname.empty()) {
+                if (const auto* cid = msgs[i].find("tool_call_id"); cid && cid->is_string()) {
+                    for (auto it = call_id_to_name.rbegin(); it != call_id_to_name.rend(); ++it) {
+                        if (it->first == cid->as_string()) {
+                            tname = it->second;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (tname.empty()) tname = !last_tool_name.empty() ? last_tool_name : "unknown";
+            p.append("<|start|>functions.");
+            p.append(tname);
+            p.append(" to=assistant<|channel|>commentary<|message|>");
+            p.append(content);
+            p.append("<|end|>");
+        }
+    }
+
+    res.conversation_prefix = p;
+    p.append("<|start|>assistant");
+    if (!enable_thinking) {
+        p.append("<|channel|>final<|message|>");
+    }
+    res.starts_in_thinking = false;
+    return res;
+}
+
 }  // namespace
 
 void append_qwen3_coder_tool_xml(std::string& p, const json::Value& tool) {
@@ -628,7 +909,8 @@ RenderedChatPrompt render_qwen35_chat_prompt(
     const std::string& default_system_prompt,
     bool is_gemma4,
     bool is_qwen3_coder,
-    const std::string& default_reasoning_effort) {
+    const std::string& default_reasoning_effort,
+    bool is_gpt_oss) {
     const auto* msgs_v = request_obj.find("messages");
     if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
         throw std::invalid_argument("Request JSON missing non-empty 'messages' array.");
@@ -726,6 +1008,14 @@ RenderedChatPrompt render_qwen35_chat_prompt(
         first_sys = trim_copy(default_system_prompt);
     }
 
+    if (is_gpt_oss) {
+        RenderedChatPrompt hres = render_gpt_oss_chat_prompt(
+            msgs, tools_v, has_tools, enable_thinking, resolved_effort, first_sys, start_idx);
+        hres.thinking_enabled = enable_thinking;
+        hres.thinking_budget_tokens = thinking_budget;
+        hres.resolved_effort = resolved_effort;
+        return hres;
+    }
     if (is_gemma4) {
         RenderedChatPrompt gres = render_gemma4_chat_prompt(msgs, tools_v, has_tools, enable_thinking, first_sys, start_idx);
         gres.thinking_enabled = enable_thinking;

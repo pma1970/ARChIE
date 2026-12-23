@@ -28,7 +28,29 @@ inline float unpack_and_dot8_u4_moe(
     return sycl::fma(-8.0f, x_sum, (s0 + s1) + (s2 + s3));
 }
 
-template <std::uint32_t GroupSize, bool UseGeGLU>
+enum class MoeActKind : std::uint8_t {
+    SwiGLU = 0,
+    GeGLU = 1,
+    SwiGLU_OAI = 2,
+};
+
+template <MoeActKind Act>
+inline float apply_moe_act(float g, float u) {
+    if constexpr (Act == MoeActKind::GeGLU) {
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        const float inner = kSqrt2OverPi * (g + 0.044715f * g * g * g);
+        return 0.5f * g * (1.0f + sycl::tanh(inner)) * u;
+    } else if constexpr (Act == MoeActKind::SwiGLU_OAI) {
+        const float gx = sycl::fmin(g, 7.0f);
+        const float ux = sycl::clamp(u, -7.0f, 7.0f);
+        const float glu = gx / (1.0f + sycl::exp(-1.702f * gx));
+        return glu * (ux + 1.0f);
+    } else {
+        return (g / (1.0f + sycl::exp(-g))) * u;
+    }
+}
+
+template <std::uint32_t GroupSize, MoeActKind Act>
 sycl::event launch_moe_gate_up_swiglu(
     sycl::queue& q,
     const float* x_norm,
@@ -41,7 +63,9 @@ sycl::event launch_moe_gate_up_swiglu(
     std::size_t M,
     std::size_t top_k,
     std::size_t moe_inter,
-    std::size_t hidden_size) {
+    std::size_t hidden_size,
+    const float* gate_bias,
+    const float* up_bias) {
     // 1 row per SIMD16 sub-group (16 rows/WG) for maximum EU occupancy & zero GRF spilling on Arc B390,
     // combined with pre-summed unsigned-nibble dot (eliminates 8 subtractions/8 weights) + 2x K-unroll!
     constexpr std::size_t kSgSize = 16;
@@ -156,15 +180,9 @@ sycl::event launch_moe_gate_up_swiglu(
                 const float sum_g = sycl::reduce_over_group(sg, acc_g, sycl::plus<float>());
                 const float sum_u = sycl::reduce_over_group(sg, acc_u, sycl::plus<float>());
                 if (lane == 0) {
-                    if constexpr (UseGeGLU) {
-                        constexpr float kSqrt2OverPi = 0.7978845608028654f;
-                        const float inner = kSqrt2OverPi * (sum_g + 0.044715f * sum_g * sum_g * sum_g);
-                        const float gelu_g = 0.5f * sum_g * (1.0f + sycl::tanh(inner));
-                        out_mid[mk * moe_inter + row] = gelu_g * sum_u;
-                    } else {
-                        const float silu_g = sum_g / (1.0f + sycl::exp(-sum_g));
-                        out_mid[mk * moe_inter + row] = silu_g * sum_u;
-                    }
+                    const float gv = sum_g + ((gate_bias != nullptr) ? gate_bias[expert * moe_inter + row] : 0.0f);
+                    const float uv = sum_u + ((up_bias != nullptr) ? up_bias[expert * moe_inter + row] : 0.0f);
+                    out_mid[mk * moe_inter + row] = apply_moe_act<Act>(gv, uv);
                 }
             });
     });
@@ -183,7 +201,8 @@ sycl::event launch_moe_down_accumulate(
     std::size_t M,
     std::size_t top_k,
     std::size_t hidden_size,
-    std::size_t moe_inter) {
+    std::size_t moe_inter,
+    const float* down_bias) {
     // 1 row per SIMD16 sub-group (128+ WGs = 2048+ SGs) for full EU occupancy + zero register spill,
     // with SLM-cached topk_ids/weights, 2x K-unroll, and pre-summed unsigned-nibble dot!
     constexpr std::size_t kSgSize = 16;
@@ -291,6 +310,9 @@ sycl::event launch_moe_down_accumulate(
                     }
 
                     total_row = sycl::fma(acc, e_weight, total_row);
+                    if (down_bias != nullptr && lane == 0) {
+                        total_row = sycl::fma(down_bias[expert * hidden_size + row], e_weight, total_row);
+                    }
                 }
 
                 const float sum = sycl::reduce_over_group(sg, total_row, sycl::plus<float>());
@@ -316,7 +338,9 @@ sycl::event moe_router_topk_f32(
     std::size_t top_k,
     bool norm_topk_prob,
     float* router_logits_scratch,
-    const float* per_expert_scale) {
+    const float* per_expert_scale,
+    const float* router_bias,
+    bool softmax_after_topk) {
     if (M == 0 || n_experts == 0 || top_k == 0) return sycl::event{};
     if (n_experts > 512) {
         throw std::invalid_argument("moe_router_topk_f32 supports n_experts <= 512.");
@@ -404,32 +428,37 @@ sycl::event moe_router_topk_f32(
 
                     float local_max = -std::numeric_limits<float>::infinity();
                     for (std::size_t e = lid; e < n_experts; e += kWgSize) {
-                        const float v = row[e];
+                        const float v = row[e] + ((router_bias != nullptr) ? router_bias[e] : 0.0f);
                         probs_slm[e] = v;
                         local_max = sycl::fmax(local_max, v);
                     }
-                    const float max_l = sycl::reduce_over_group(item.get_group(), local_max, sycl::maximum<float>());
-                    float local_sum = 0.0f;
-                    for (std::size_t e = lid; e < n_experts; e += kWgSize) {
-                        const float p = sycl::exp(probs_slm[e] - max_l);
-                        probs_slm[e] = p;
-                        local_sum += p;
-                    }
-                    const float sum_p = sycl::reduce_over_group(item.get_group(), local_sum, sycl::plus<float>());
-                    const float inv_sum = 1.0f / sum_p;
-                    for (std::size_t e = lid; e < n_experts; e += kWgSize) {
-                        probs_slm[e] *= inv_sum;
+                    if (!softmax_after_topk) {
+                        const float max_l = sycl::reduce_over_group(item.get_group(), local_max, sycl::maximum<float>());
+                        float local_sum = 0.0f;
+                        for (std::size_t e = lid; e < n_experts; e += kWgSize) {
+                            const float p = sycl::exp(probs_slm[e] - max_l);
+                            probs_slm[e] = p;
+                            local_sum += p;
+                        }
+                        const float sum_p = sycl::reduce_over_group(item.get_group(), local_sum, sycl::plus<float>());
+                        const float inv_sum = 1.0f / sum_p;
+                        for (std::size_t e = lid; e < n_experts; e += kWgSize) {
+                            probs_slm[e] *= inv_sum;
+                        }
                     }
                     sycl::group_barrier(item.get_group());
 
-                    // Parallel O(top_k) argmax via packed uint64 group-reduce (replaces 2048-iter serial lid==0 loop!)
+                    // Parallel O(top_k) argmax via sign-ordered uint64 group-reduce (supports negative raw logits!)
                     for (std::size_t k = 0; k < top_k; ++k) {
                         std::uint64_t best_local = 0ULL;
                         for (std::size_t e = lid; e < n_experts; e += kWgSize) {
                             const float p = probs_slm[e];
-                            if (p >= 0.0f) {
+                            if (!(sycl::isinf(p) && p < 0.0f)) {
+                                const std::uint32_t bits = sycl::bit_cast<std::uint32_t>(p);
+                                const std::uint32_t ord =
+                                    (bits & 0x80000000u) ? (~bits) : (bits ^ 0x80000000u);
                                 const std::uint64_t key =
-                                    (static_cast<std::uint64_t>(sycl::bit_cast<std::uint32_t>(p) + 1u) << 32) |
+                                    (static_cast<std::uint64_t>(ord) << 32) |
                                     static_cast<std::uint64_t>(0xFFFFFFFFu - static_cast<std::uint32_t>(e));
                                 if (key > best_local) best_local = key;
                             }
@@ -441,7 +470,7 @@ sycl::event moe_router_topk_f32(
                             const float best_v = probs_slm[best_e];
                             topi_slm[k] = static_cast<std::int32_t>(best_e);
                             topw_slm[k] = best_v;
-                            probs_slm[best_e] = -2.0f;
+                            probs_slm[best_e] = -std::numeric_limits<float>::infinity();
                         }
                         sycl::group_barrier(item.get_group());
                     }
@@ -449,7 +478,13 @@ sycl::event moe_router_topk_f32(
                     if (lid < top_k) {
                         const std::int32_t eid = topi_slm[lid];
                         float w = topw_slm[lid];
-                        if (norm_topk_prob) {
+                        if (softmax_after_topk) {
+                            float max_t = -std::numeric_limits<float>::infinity();
+                            for (std::size_t k = 0; k < top_k; ++k) max_t = sycl::fmax(max_t, topw_slm[k]);
+                            float sum_e = 0.0f;
+                            for (std::size_t k = 0; k < top_k; ++k) sum_e += sycl::exp(topw_slm[k] - max_t);
+                            w = sycl::exp(w - max_t) / sum_e;
+                        } else if (norm_topk_prob) {
                             float total_w = 0.0f;
                             for (std::size_t k = 0; k < top_k; ++k) total_w += topw_slm[k];
                             if (total_w > 0.0f) w /= total_w;
@@ -495,21 +530,24 @@ sycl::event moe_router_topk_f32(
                         const sycl::float4 wv = w4[i];
                         dot += xv.x() * wv.x() + xv.y() * wv.y() + xv.z() * wv.z() + xv.w() * wv.w();
                     }
+                    if (router_bias != nullptr) dot += router_bias[e];
                     probs_slm[e] = dot;
                     local_max = sycl::fmax(local_max, dot);
                 }
 
-                const float max_l = sycl::reduce_over_group(item.get_group(), local_max, sycl::maximum<float>());
-                float local_sum = 0.0f;
-                for (std::size_t e = lid; e < n_experts; e += kWgSize) {
-                    const float p = sycl::exp(probs_slm[e] - max_l);
-                    probs_slm[e] = p;
-                    local_sum += p;
-                }
-                const float sum_p = sycl::reduce_over_group(item.get_group(), local_sum, sycl::plus<float>());
-                const float inv_sum = 1.0f / sum_p;
-                for (std::size_t e = lid; e < n_experts; e += kWgSize) {
-                    probs_slm[e] *= inv_sum;
+                if (!softmax_after_topk) {
+                    const float max_l = sycl::reduce_over_group(item.get_group(), local_max, sycl::maximum<float>());
+                    float local_sum = 0.0f;
+                    for (std::size_t e = lid; e < n_experts; e += kWgSize) {
+                        const float p = sycl::exp(probs_slm[e] - max_l);
+                        probs_slm[e] = p;
+                        local_sum += p;
+                    }
+                    const float sum_p = sycl::reduce_over_group(item.get_group(), local_sum, sycl::plus<float>());
+                    const float inv_sum = 1.0f / sum_p;
+                    for (std::size_t e = lid; e < n_experts; e += kWgSize) {
+                        probs_slm[e] *= inv_sum;
+                    }
                 }
                 sycl::group_barrier(item.get_group());
 
@@ -518,7 +556,7 @@ sycl::event moe_router_topk_f32(
                     float w_sum = 0.0f;
                     for (std::size_t k = 0; k < top_k; ++k) {
                         std::size_t best_e = 0;
-                        float best_v = -1.0f;
+                        float best_v = -std::numeric_limits<float>::infinity();
                         for (std::size_t e = 0; e < n_experts; ++e) {
                             const float v = probs_slm[e];
                             if (v > best_v) {
@@ -529,9 +567,19 @@ sycl::event moe_router_topk_f32(
                         topk_ids[m * top_k + k] = static_cast<std::int32_t>(best_e);
                         topk_weights[m * top_k + k] = best_v;
                         w_sum += best_v;
-                        probs_slm[best_e] = -2.0f;
+                        probs_slm[best_e] = -std::numeric_limits<float>::infinity();
                     }
-                    if (norm_topk_prob && w_sum > 0.0f) {
+                    if (softmax_after_topk) {
+                        float max_t = -std::numeric_limits<float>::infinity();
+                        for (std::size_t k = 0; k < top_k; ++k) max_t = sycl::fmax(max_t, topk_weights[m * top_k + k]);
+                        float sum_e = 0.0f;
+                        for (std::size_t k = 0; k < top_k; ++k) {
+                            topk_weights[m * top_k + k] = sycl::exp(topk_weights[m * top_k + k] - max_t);
+                            sum_e += topk_weights[m * top_k + k];
+                        }
+                        const float inv_e = 1.0f / sum_e;
+                        for (std::size_t k = 0; k < top_k; ++k) topk_weights[m * top_k + k] *= inv_e;
+                    } else if (norm_topk_prob && w_sum > 0.0f) {
                         const float inv_w = 1.0f / w_sum;
                         for (std::size_t k = 0; k < top_k; ++k) {
                             topk_weights[m * top_k + k] *= inv_w;
@@ -559,30 +607,36 @@ sycl::event moe_gate_up_swiglu_q4_arc_f32(
     std::size_t top_k,
     std::size_t moe_inter,
     std::size_t hidden_size,
-    bool use_geglu) {
+    bool use_geglu,
+    bool use_oai_swiglu,
+    const float* gate_bias,
+    const float* up_bias) {
     if (!is_q4_dtype(W_gate_exps.dtype) || W_gate_exps.dtype != W_up_exps.dtype) {
         throw std::invalid_argument("moe_gate_up_swiglu_q4_arc_f32 requires matching Q4_ARC dtypes.");
     }
+    auto dispatch = [&](auto gs_tag) -> sycl::event {
+        constexpr std::uint32_t GS = decltype(gs_tag)::value;
+        if (use_oai_swiglu) {
+            return launch_moe_gate_up_swiglu<GS, MoeActKind::SwiGLU_OAI>(
+                q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+                W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
+                M, top_k, moe_inter, hidden_size, gate_bias, up_bias);
+        }
+        if (use_geglu) {
+            return launch_moe_gate_up_swiglu<GS, MoeActKind::GeGLU>(
+                q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+                W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
+                M, top_k, moe_inter, hidden_size, gate_bias, up_bias);
+        }
+        return launch_moe_gate_up_swiglu<GS, MoeActKind::SwiGLU>(
+            q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+            W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
+            M, top_k, moe_inter, hidden_size, gate_bias, up_bias);
+    };
     if (W_gate_exps.dtype == DType::Q4_ARC_G32) {
-        return use_geglu
-            ? launch_moe_gate_up_swiglu<32, true>(
-                  q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-                  W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
-                  M, top_k, moe_inter, hidden_size)
-            : launch_moe_gate_up_swiglu<32, false>(
-                  q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-                  W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
-                  M, top_k, moe_inter, hidden_size);
+        return dispatch(std::integral_constant<std::uint32_t, 32>{});
     }
-    return use_geglu
-        ? launch_moe_gate_up_swiglu<128, true>(
-              q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-              W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
-              M, top_k, moe_inter, hidden_size)
-        : launch_moe_gate_up_swiglu<128, false>(
-              q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-              W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
-              M, top_k, moe_inter, hidden_size);
+    return dispatch(std::integral_constant<std::uint32_t, 128>{});
 }
 
 sycl::event moe_down_accumulate_q4_arc_f32(
@@ -596,18 +650,19 @@ sycl::event moe_down_accumulate_q4_arc_f32(
     std::size_t top_k,
     std::size_t hidden_size,
     std::size_t moe_inter,
-    const float* residual) {
+    const float* residual,
+    const float* down_bias) {
     if (!is_q4_dtype(W_down_exps.dtype)) {
         throw std::invalid_argument("moe_down_accumulate_q4_arc_f32 requires Q4_ARC_G32 or Q4_ARC_G128.");
     }
     if (W_down_exps.dtype == DType::Q4_ARC_G32) {
         return launch_moe_down_accumulate<32>(
             q, mid, W_down_exps.q4_qs(), W_down_exps.q4_scales(),
-            topk_ids, topk_weights, out, residual, M, top_k, hidden_size, moe_inter);
+            topk_ids, topk_weights, out, residual, M, top_k, hidden_size, moe_inter, down_bias);
     }
     return launch_moe_down_accumulate<128>(
         q, mid, W_down_exps.q4_qs(), W_down_exps.q4_scales(),
-        topk_ids, topk_weights, out, residual, M, top_k, hidden_size, moe_inter);
+        topk_ids, topk_weights, out, residual, M, top_k, hidden_size, moe_inter, down_bias);
 }
 
 sycl::event moe_add_gated_shared_expert_f32(
@@ -760,7 +815,7 @@ namespace sycl_mat = sycl::ext::oneapi::experimental::matrix;
 // Hardware XMX/DPAS Expert-Grouped MoE Gate+Up+SwiGLU/GeGLU Prefill:
 //   - Tile: kBM = 16 tokens (kTileT=16 = 2x DPAS kTM=8), kBN = 128 output rows (8x DPAS kTN=16), kBK = 64
 //   - Only 42 KiB SLM total, ZERO register spill, runs at Intel Arc B390 XMX/DPAS peak (4+ TFLOPS)!
-template <std::uint32_t GroupSize, bool UseGeGLU>
+template <std::uint32_t GroupSize, MoeActKind Act>
 sycl::event launch_moe_grouped_dpas_gate_up(
     sycl::queue& q,
     const float* x_norm,
@@ -774,7 +829,9 @@ sycl::event launch_moe_grouped_dpas_gate_up(
     std::size_t top_k,
     std::size_t n_experts,
     std::size_t moe_inter,
-    std::size_t hidden_size) {
+    std::size_t hidden_size,
+    const float* gate_bias,
+    const float* up_bias) {
     constexpr std::size_t kTM = 8;
     constexpr std::size_t kTN = 16;
     constexpr std::size_t kTK = 16;
@@ -965,20 +1022,16 @@ sycl::event launch_moe_grouped_dpas_gate_up(
                 sycl_mat::joint_matrix_store(sg, acc_u, sg_c_ptr, kTN, sycl_mat::layout::row_major);
                 sycl::group_barrier(sg);
                 if (gn < moe_inter) {
+                    const float bg_v = (gate_bias != nullptr) ? gate_bias[expert * moe_inter + gn] : 0.0f;
+                    const float bu_v = (up_bias != nullptr) ? up_bias[expert * moe_inter + gn] : 0.0f;
                     #pragma unroll
                     for (std::size_t r = 0; r < kTM; ++r) {
                         const std::size_t lt = tile_m + r;
                         if (lt < t_len) {
-                            const float gv = g_vals[r];
-                            const float uv = sg_c_ptr.get()[r * kTN + lane];
+                            const float gv = g_vals[r] + bg_v;
+                            const float uv = sg_c_ptr.get()[r * kTN + lane] + bu_v;
                             const std::size_t mk = static_cast<std::size_t>(mk_slm[lt]);
-                            if constexpr (UseGeGLU) {
-                                constexpr float kSqrt2OverPi = 0.7978845608028654f;
-                                const float inner = kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv);
-                                out_mid[mk * moe_inter + gn] = 0.5f * gv * (1.0f + sycl::tanh(inner)) * uv;
-                            } else {
-                                out_mid[mk * moe_inter + gn] = (gv / (1.0f + sycl::exp(-gv))) * uv;
-                            }
+                            out_mid[mk * moe_inter + gn] = apply_moe_act<Act>(gv, uv);
                         }
                     }
                 }
@@ -1003,7 +1056,8 @@ sycl::event launch_moe_grouped_dpas_down_scatter(
     std::size_t top_k,
     std::size_t n_experts,
     std::size_t hidden_size,
-    std::size_t moe_inter) {
+    std::size_t moe_inter,
+    const float* down_bias) {
     if (residual != nullptr) {
         if (residual != out) {
             q.memcpy(out, residual, M * hidden_size * sizeof(float));
@@ -1162,12 +1216,13 @@ sycl::event launch_moe_grouped_dpas_down_scatter(
                 sycl::group_barrier(sg);
 
                 if (gn < hidden_size) {
+                    const float bd_v = (down_bias != nullptr) ? down_bias[expert * hidden_size + gn] : 0.0f;
                     #pragma unroll
                     for (std::size_t r = 0; r < kTM; ++r) {
                         const std::size_t lt = tile_m + r;
                         if (lt < t_len) {
                             const std::size_t tok = static_cast<std::size_t>(tok_slm[lt]);
-                            const float weighted = sg_c_ptr.get()[r * kTN + lane] * w_slm[lt];
+                            const float weighted = (sg_c_ptr.get()[r * kTN + lane] + bd_v) * w_slm[lt];
                             sycl::atomic_ref<
                                 float,
                                 sycl::memory_order::relaxed,
@@ -1183,7 +1238,7 @@ sycl::event launch_moe_grouped_dpas_down_scatter(
 }
 #endif  // SYCL_EXT_ONEAPI_MATRIX
 
-template <std::uint32_t GroupSize, bool UseGeGLU>
+template <std::uint32_t GroupSize, MoeActKind Act>
 sycl::event launch_moe_grouped_gate_up(
     sycl::queue& q,
     const float* x_norm,
@@ -1197,7 +1252,9 @@ sycl::event launch_moe_grouped_gate_up(
     std::size_t top_k,
     std::size_t n_experts,
     std::size_t moe_inter,
-    std::size_t hidden_size) {
+    std::size_t hidden_size,
+    const float* gate_bias,
+    const float* up_bias) {
     constexpr std::size_t kSgSize = 16;
     constexpr std::size_t kSgsPerWg = 16;
     constexpr std::size_t kWgSize = kSgSize * kSgsPerWg;
@@ -1372,13 +1429,9 @@ sycl::event launch_moe_grouped_gate_up(
                         const float sum_u = sycl::reduce_over_group(sg, acc_u[t], sycl::plus<float>());
                         if (lane == 0) {
                             const std::size_t mk = static_cast<std::size_t>(mk_slm[t]);
-                            if constexpr (UseGeGLU) {
-                                constexpr float kSqrt2OverPi = 0.7978845608028654f;
-                                const float inner = kSqrt2OverPi * (sum_g + 0.044715f * sum_g * sum_g * sum_g);
-                                out_mid[mk * moe_inter + row] = 0.5f * sum_g * (1.0f + sycl::tanh(inner)) * sum_u;
-                            } else {
-                                out_mid[mk * moe_inter + row] = (sum_g / (1.0f + sycl::exp(-sum_g))) * sum_u;
-                            }
+                            const float gv = sum_g + ((gate_bias != nullptr) ? gate_bias[expert * moe_inter + row] : 0.0f);
+                            const float uv = sum_u + ((up_bias != nullptr) ? up_bias[expert * moe_inter + row] : 0.0f);
+                            out_mid[mk * moe_inter + row] = apply_moe_act<Act>(gv, uv);
                         }
                     }
                 }
@@ -1400,7 +1453,8 @@ sycl::event launch_moe_grouped_down_scatter(
     std::size_t top_k,
     std::size_t n_experts,
     std::size_t hidden_size,
-    std::size_t moe_inter) {
+    std::size_t moe_inter,
+    const float* down_bias) {
     // Prepare output accumulator buffer
     if (residual != nullptr) {
         if (residual != out) {
@@ -1546,7 +1600,8 @@ sycl::event launch_moe_grouped_down_scatter(
                         const float sum = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
                         if (lane == 0) {
                             const std::size_t tok = static_cast<std::size_t>(tok_slm[t]);
-                            const float weighted = sum * w_slm[t];
+                            const float bd_v = (down_bias != nullptr) ? down_bias[expert * hidden_size + row] : 0.0f;
+                            const float weighted = (sum + bd_v) * w_slm[t];
                             sycl::atomic_ref<
                                 float,
                                 sycl::memory_order::relaxed,
@@ -1575,54 +1630,63 @@ sycl::event moe_grouped_gate_up_swiglu_q4_arc_f32(
     std::size_t n_experts,
     std::size_t moe_inter,
     std::size_t hidden_size,
-    bool use_geglu) {
+    bool use_geglu,
+    bool use_oai_swiglu,
+    const float* gate_bias,
+    const float* up_bias) {
     if (!is_q4_dtype(W_gate_exps.dtype) || W_gate_exps.dtype != W_up_exps.dtype) {
         throw std::invalid_argument("moe_grouped_gate_up_swiglu_q4_arc_f32 requires matching Q4_ARC dtypes.");
     }
 #ifdef SYCL_EXT_ONEAPI_MATRIX
     if ((hidden_size % 64) == 0 && q.get_device().has(sycl::aspect::fp16)) {
+        auto dispatch_dpas = [&](auto gs_tag) -> sycl::event {
+            constexpr std::uint32_t GS = decltype(gs_tag)::value;
+            if (use_oai_swiglu) {
+                return launch_moe_grouped_dpas_gate_up<GS, MoeActKind::SwiGLU_OAI>(
+                    q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+                    W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
+                    M, top_k, n_experts, moe_inter, hidden_size, gate_bias, up_bias);
+            }
+            if (use_geglu) {
+                return launch_moe_grouped_dpas_gate_up<GS, MoeActKind::GeGLU>(
+                    q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+                    W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
+                    M, top_k, n_experts, moe_inter, hidden_size, gate_bias, up_bias);
+            }
+            return launch_moe_grouped_dpas_gate_up<GS, MoeActKind::SwiGLU>(
+                q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+                W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
+                M, top_k, n_experts, moe_inter, hidden_size, gate_bias, up_bias);
+        };
         if (W_gate_exps.dtype == DType::Q4_ARC_G32) {
-            return use_geglu
-                ? launch_moe_grouped_dpas_gate_up<32, true>(
-                      q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-                      W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
-                      M, top_k, n_experts, moe_inter, hidden_size)
-                : launch_moe_grouped_dpas_gate_up<32, false>(
-                      q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-                      W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
-                      M, top_k, n_experts, moe_inter, hidden_size);
+            return dispatch_dpas(std::integral_constant<std::uint32_t, 32>{});
         }
-        return use_geglu
-            ? launch_moe_grouped_dpas_gate_up<128, true>(
-                  q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-                  W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
-                  M, top_k, n_experts, moe_inter, hidden_size)
-            : launch_moe_grouped_dpas_gate_up<128, false>(
-                  q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-                  W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
-                  M, top_k, n_experts, moe_inter, hidden_size);
+        return dispatch_dpas(std::integral_constant<std::uint32_t, 128>{});
     }
 #endif
+    auto dispatch_fb = [&](auto gs_tag) -> sycl::event {
+        constexpr std::uint32_t GS = decltype(gs_tag)::value;
+        if (use_oai_swiglu) {
+            return launch_moe_grouped_gate_up<GS, MoeActKind::SwiGLU_OAI>(
+                q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+                W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
+                M, top_k, n_experts, moe_inter, hidden_size, gate_bias, up_bias);
+        }
+        if (use_geglu) {
+            return launch_moe_grouped_gate_up<GS, MoeActKind::GeGLU>(
+                q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+                W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
+                M, top_k, n_experts, moe_inter, hidden_size, gate_bias, up_bias);
+        }
+        return launch_moe_grouped_gate_up<GS, MoeActKind::SwiGLU>(
+            q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
+            W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
+            M, top_k, n_experts, moe_inter, hidden_size, gate_bias, up_bias);
+    };
     if (W_gate_exps.dtype == DType::Q4_ARC_G32) {
-        return use_geglu
-            ? launch_moe_grouped_gate_up<32, true>(
-                  q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-                  W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
-                  M, top_k, n_experts, moe_inter, hidden_size)
-            : launch_moe_grouped_gate_up<32, false>(
-                  q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-                  W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
-                  M, top_k, n_experts, moe_inter, hidden_size);
+        return dispatch_fb(std::integral_constant<std::uint32_t, 32>{});
     }
-    return use_geglu
-        ? launch_moe_grouped_gate_up<128, true>(
-              q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-              W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
-              M, top_k, n_experts, moe_inter, hidden_size)
-        : launch_moe_grouped_gate_up<128, false>(
-              q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
-              W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
-              M, top_k, n_experts, moe_inter, hidden_size);
+    return dispatch_fb(std::integral_constant<std::uint32_t, 128>{});
 }
 
 sycl::event moe_grouped_down_scatter_q4_arc_f32(
@@ -1637,7 +1701,8 @@ sycl::event moe_grouped_down_scatter_q4_arc_f32(
     std::size_t n_experts,
     std::size_t hidden_size,
     std::size_t moe_inter,
-    const float* residual) {
+    const float* residual,
+    const float* down_bias) {
     if (!is_q4_dtype(W_down_exps.dtype)) {
         throw std::invalid_argument("moe_grouped_down_scatter_q4_arc_f32 requires Q4_ARC_G32 or Q4_ARC_G128.");
     }
@@ -1646,21 +1711,21 @@ sycl::event moe_grouped_down_scatter_q4_arc_f32(
         if (W_down_exps.dtype == DType::Q4_ARC_G32) {
             return launch_moe_grouped_dpas_down_scatter<32>(
                 q, mid, W_down_exps.q4_qs(), W_down_exps.q4_scales(),
-                topk_weights, scratch, out, residual, M, top_k, n_experts, hidden_size, moe_inter);
+                topk_weights, scratch, out, residual, M, top_k, n_experts, hidden_size, moe_inter, down_bias);
         }
         return launch_moe_grouped_dpas_down_scatter<128>(
             q, mid, W_down_exps.q4_qs(), W_down_exps.q4_scales(),
-            topk_weights, scratch, out, residual, M, top_k, n_experts, hidden_size, moe_inter);
+            topk_weights, scratch, out, residual, M, top_k, n_experts, hidden_size, moe_inter, down_bias);
     }
 #endif
     if (W_down_exps.dtype == DType::Q4_ARC_G32) {
         return launch_moe_grouped_down_scatter<32>(
             q, mid, W_down_exps.q4_qs(), W_down_exps.q4_scales(),
-            topk_weights, scratch, out, residual, M, top_k, n_experts, hidden_size, moe_inter);
+            topk_weights, scratch, out, residual, M, top_k, n_experts, hidden_size, moe_inter, down_bias);
     }
     return launch_moe_grouped_down_scatter<128>(
         q, mid, W_down_exps.q4_qs(), W_down_exps.q4_scales(),
-        topk_weights, scratch, out, residual, M, top_k, n_experts, hidden_size, moe_inter);
+        topk_weights, scratch, out, residual, M, top_k, n_experts, hidden_size, moe_inter, down_bias);
 }
 
 sycl::event moe_cache_upload_experts(

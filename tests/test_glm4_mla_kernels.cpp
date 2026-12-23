@@ -8,6 +8,7 @@
 #include "server/stream_parser.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -191,6 +192,93 @@ void test_mla_pipeline(DeviceContext& ctx) {
     check(max_err < 1e-3f, "Full MLA pipeline GPU vs CPU FP32 < 1e-3");
 }
 
+void test_mla_glm4_full_scale_4k(DeviceContext& ctx) {
+    sycl::queue& q = ctx.queue();
+    constexpr std::size_t n_heads = 20, k_dim = 576, v_dim = 512, seq_len = 4096, max_splits = 64;
+    const float scale = 1.0f / std::sqrt(256.0f);
+
+    std::mt19937 rng(707);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+    std::vector<float> q_host(n_heads * k_dim);
+    std::vector<sycl::half> kv_host(seq_len * k_dim);
+    for (auto& v : q_host) v = dist(rng);
+    for (auto& v : kv_host) v = sycl::half(dist(rng));
+
+    auto d_q = UsmBuffer::allocate(ctx, q_host.size() * sizeof(float), AllocKind::Device);
+    auto d_kv = UsmBuffer::allocate(ctx, kv_host.size() * sizeof(sycl::half), AllocKind::Device);
+    auto d_out = UsmBuffer::allocate(ctx, n_heads * v_dim * sizeof(float), AllocKind::Shared);
+    auto d_out_ss = UsmBuffer::allocate(ctx, n_heads * v_dim * sizeof(float), AllocKind::Shared);
+    auto d_pos = UsmBuffer::allocate(ctx, sizeof(std::int32_t), AllocKind::Shared);
+    auto d_po = UsmBuffer::allocate(ctx, n_heads * max_splits * v_dim * sizeof(float), AllocKind::Device);
+    auto d_pm = UsmBuffer::allocate(ctx, n_heads * max_splits * sizeof(float), AllocKind::Device);
+    auto d_pl = UsmBuffer::allocate(ctx, n_heads * max_splits * sizeof(float), AllocKind::Device);
+
+    q.memcpy(d_q.data(), q_host.data(), q_host.size() * sizeof(float));
+    q.memcpy(d_kv.data(), kv_host.data(), kv_host.size() * sizeof(sycl::half));
+    d_pos.as<std::int32_t>()[0] = static_cast<std::int32_t>(seq_len - 1);
+    q.wait_and_throw();
+
+    kernels::FlashDecodeScratch fs{d_po.as<float>(), d_pm.as<float>(), d_pl.as<float>(), max_splits};
+    // Compare 2-stage FlashDecode (64 splits) vs single-stage cooperative multi-head AND CPU FP32!
+    kernels::attention_mla_causal_f32(
+        q, d_q.as<float>(), d_kv.as<sycl::half>(), d_out.as<float>(),
+        d_pos.as<std::int32_t>(), 1, n_heads, k_dim, v_dim, scale, &fs, seq_len);
+    kernels::attention_mla_causal_f32(
+        q, d_q.as<float>(), d_kv.as<sycl::half>(), d_out_ss.as<float>(),
+        d_pos.as<std::int32_t>(), 1, n_heads, k_dim, v_dim, scale, nullptr, 0);
+    q.wait_and_throw();
+
+    // Check FlashDecode vs SingleStage agreement across all 20 heads
+    float max_ss_diff = 0.0f;
+    for (std::size_t i = 0; i < n_heads * v_dim; ++i) {
+        max_ss_diff = std::max(max_ss_diff, std::abs(d_out.as<float>()[i] - d_out_ss.as<float>()[i]));
+    }
+    // Check head 0 & head 19 against exact CPU FP32 reference
+    float max_cpu_err = 0.0f;
+    for (std::size_t h : {std::size_t{0}, std::size_t{19}}) {
+        std::vector<float> sc(seq_len);
+        float m = -1e30f;
+        for (std::size_t t = 0; t < seq_len; ++t) {
+            float dot = 0.0f;
+            for (std::size_t d = 0; d < k_dim; ++d) {
+                dot += q_host[h * k_dim + d] * static_cast<float>(kv_host[t * k_dim + d]);
+            }
+            sc[t] = dot * scale;
+            m = std::max(m, sc[t]);
+        }
+        float l = 0.0f;
+        std::vector<float> ref(v_dim, 0.0f);
+        for (std::size_t t = 0; t < seq_len; ++t) {
+            const float w = std::exp(sc[t] - m);
+            l += w;
+            for (std::size_t d = 0; d < v_dim; ++d) {
+                ref[d] += w * static_cast<float>(kv_host[t * k_dim + d]);
+            }
+        }
+        for (std::size_t d = 0; d < v_dim; ++d) {
+            max_cpu_err = std::max(max_cpu_err, std::abs(d_out.as<float>()[h * v_dim + d] - ref[d] / l));
+        }
+    }
+
+    // Microbenchmark 47 layers at seq_len=4096 (real GLM-4.7-Flash 1-token MLA attention cost!)
+    constexpr int kIters = 47;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+        kernels::attention_mla_causal_f32(
+            q, d_q.as<float>(), d_kv.as<sycl::half>(), d_out.as<float>(),
+            d_pos.as<std::int32_t>(), 1, n_heads, k_dim, v_dim, scale, &fs, seq_len);
+    }
+    q.wait_and_throw();
+    const double ms_47 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double eff_bw = (static_cast<double>(kIters) * seq_len * k_dim * sizeof(sycl::half) / 1e9) / (ms_47 / 1e3);
+    std::cout << "[test_glm4_mla] GLM-4.7 4K (20h x 576k x 512v, 64 splits): cpu_err=" << max_cpu_err
+              << " ss_diff=" << max_ss_diff << " | 47-layer attn=" << ms_47
+              << " ms (" << (ms_47 / kIters) << " ms/layer, unique KV BW=" << eff_bw << " GB/s)\n";
+    check(max_ss_diff < 1e-4f, "GLM-4.7 4K FlashDecode vs SingleStage < 1e-4");
+    check(max_cpu_err < 1e-3f, "GLM-4.7 4K FlashDecode vs CPU FP32 < 1e-3");
+}
+
 void test_sigmoid_bias_router(DeviceContext& ctx) {
     sycl::queue& q = ctx.queue();
     constexpr std::size_t M = 4, H = 64, E = 64, K = 4;
@@ -293,6 +381,7 @@ int main() {
     try {
         DeviceContext ctx(/*enable_profiling=*/false, /*prefer_level_zero=*/true);
         test_mla_pipeline(ctx);
+        test_mla_glm4_full_scale_4k(ctx);
         test_sigmoid_bias_router(ctx);
         test_glm4_template_and_tool_parser();
     } catch (const std::exception& ex) {

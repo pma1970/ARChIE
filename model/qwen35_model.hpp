@@ -516,7 +516,7 @@ private:
     UsmBuffer mla_q_a_buf_;
     UsmBuffer mla_q_abs_buf_;
     UsmBuffer mla_attn_lat_buf_;
-    static constexpr std::size_t kFlashMaxSplits = 16;
+    static constexpr std::size_t kFlashMaxSplits = 64;
     UsmBuffer flash_p_out_;
     UsmBuffer flash_p_m_;
     UsmBuffer flash_p_l_;

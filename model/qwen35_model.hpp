@@ -121,7 +121,9 @@ struct Qwen35Config {
         return (is_gemma4() || is_gpt_oss()) && layer < is_swa_layer.size() && is_swa_layer[layer] != 0;
     }
 
-    HybridStateConfig to_state_config(std::size_t max_seq_len) const noexcept {
+    HybridStateConfig to_state_config(
+        std::size_t max_seq_len,
+        std::size_t max_prefill_chunk = 512) const noexcept {
         HybridStateConfig sc;
         sc.n_layers = n_layers;
         sc.full_attention_interval = full_attention_interval;
@@ -160,7 +162,9 @@ struct Qwen35Config {
         if (is_gemma4() || is_gpt_oss()) {
             sc.is_gemma4 = true;  // Enables heterogeneous SWA ring-buffer + Global KV cache
             sc.swa_window = sliding_window;
-            sc.swa_ring_size = sliding_window + 16;  // +16 speculative rollback safety slack
+            // Ring buffer must hold at least `sliding_window + max_prefill_chunk` so writing M
+            // tokens in a prefill chunk never overwrites the W-1 history slots needed by token 0!
+            sc.swa_ring_size = sliding_window + std::max<std::size_t>(max_prefill_chunk, 512) + 16;
             sc.n_kv_heads_swa = n_kv_heads_swa;
             sc.attn_head_dim_swa = attn_head_dim_swa;
             sc.is_swa_layer = is_swa_layer;

@@ -480,8 +480,11 @@ void LocalOpenAIServer::load_model(const std::string& model_path, const std::str
 
     auto new_state = std::make_unique<HybridSequenceState>(
         ctx_, new_model->config().to_state_config(cfg_.max_seq_len), &tracker_);
-    auto new_prefix = std::make_unique<PrefixStateCache>(
-        ctx_, new_model->config().to_state_config(cfg_.max_seq_len), &tracker_);
+    std::unique_ptr<PrefixStateCache> new_prefix;
+    if (cfg_.enable_prefix_cache) {
+        new_prefix = std::make_unique<PrefixStateCache>(
+            ctx_, new_model->config().to_state_config(cfg_.max_seq_len), &tracker_);
+    }
     std::unique_ptr<SpecCheckpointBuffer> new_spec;
     if (cfg_.enable_speculative) {
         new_spec = std::make_unique<SpecCheckpointBuffer>(

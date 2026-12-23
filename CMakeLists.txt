@@ -38,6 +38,7 @@ add_library(iearc_kernels STATIC
     kernels/mla_sycl.cpp
     kernels/deltanet_sycl.cpp
     kernels/moe_q4_sycl.cpp
+    kernels/mamba2_sycl.cpp
     kernels/qwen4_sycl.cpp
 )
 target_include_directories(iearc_kernels PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -211,4 +212,10 @@ if(IEARC_BUILD_TESTS)
     )
     target_link_libraries(test_glm4_mla_kernels PRIVATE iearc_server_lib)
     add_test(NAME test_glm4_mla_kernels COMMAND test_glm4_mla_kernels)
+
+    add_executable(test_nemotron_mamba2_kernels
+        tests/test_nemotron_mamba2_kernels.cpp
+    )
+    target_link_libraries(test_nemotron_mamba2_kernels PRIVATE iearc_model)
+    add_test(NAME test_nemotron_mamba2_kernels COMMAND test_nemotron_mamba2_kernels)
 endif()

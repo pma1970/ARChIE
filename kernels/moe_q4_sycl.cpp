@@ -32,6 +32,7 @@ enum class MoeActKind : std::uint8_t {
     SwiGLU = 0,
     GeGLU = 1,
     SwiGLU_OAI = 2,
+    ReLU2 = 3,
 };
 
 template <MoeActKind Act>
@@ -45,6 +46,10 @@ inline float apply_moe_act(float g, float u) {
         const float ux = sycl::clamp(u, -7.0f, 7.0f);
         const float glu = gx / (1.0f + sycl::exp(-1.702f * gx));
         return glu * (ux + 1.0f);
+    } else if constexpr (Act == MoeActKind::ReLU2) {
+        (void)g;
+        const float r = sycl::fmax(u, 0.0f);
+        return r * r;
     } else {
         return (g / (1.0f + sycl::exp(-g))) * u;
     }
@@ -119,9 +124,10 @@ sycl::event launch_moe_gate_up_swiglu(
 
                 const std::size_t row_qs_off = expert * exp_qs_bytes + row * row_qs_bytes;
                 const std::size_t row_sc_off = expert * exp_scales + row * row_scales;
-                const auto* g_u32 = reinterpret_cast<const std::uint32_t*>(qs_gate + row_qs_off);
+                const auto* g_u32 = (Act != MoeActKind::ReLU2)
+                    ? reinterpret_cast<const std::uint32_t*>(qs_gate + row_qs_off) : nullptr;
                 const auto* u_u32 = reinterpret_cast<const std::uint32_t*>(qs_up + row_qs_off);
-                const sycl::half* g_sc = sc_gate + row_sc_off;
+                const sycl::half* g_sc = (Act != MoeActKind::ReLU2) ? (sc_gate + row_sc_off) : nullptr;
                 const sycl::half* u_sc = sc_up + row_sc_off;
 
                 float acc_g = 0.0f;
@@ -141,13 +147,14 @@ sycl::event launch_moe_gate_up_swiglu(
                     const std::size_t sc_idx0 = (GroupSize == 32) ? (c0 * 4 + sb_local) : c0;
                     const std::size_t sc_idx1 = (GroupSize == 32) ? (c1 * 4 + sb_local) : c1;
 
-                    const std::uint32_t pg0 = g_u32[c0 * 16 + lane];
-                    const std::uint32_t pg1 = g_u32[c1 * 16 + lane];
+                    if constexpr (Act != MoeActKind::ReLU2) {
+                        const std::uint32_t pg0 = g_u32[c0 * 16 + lane];
+                        const std::uint32_t pg1 = g_u32[c1 * 16 + lane];
+                        acc_g = sycl::fma(unpack_and_dot8_u4_moe(pg0, x0_lo, x0_hi, xs0), static_cast<float>(g_sc[sc_idx0]), acc_g);
+                        acc_g = sycl::fma(unpack_and_dot8_u4_moe(pg1, x1_lo, x1_hi, xs1), static_cast<float>(g_sc[sc_idx1]), acc_g);
+                    }
                     const std::uint32_t pu0 = u_u32[c0 * 16 + lane];
                     const std::uint32_t pu1 = u_u32[c1 * 16 + lane];
-
-                    acc_g = sycl::fma(unpack_and_dot8_u4_moe(pg0, x0_lo, x0_hi, xs0), static_cast<float>(g_sc[sc_idx0]), acc_g);
-                    acc_g = sycl::fma(unpack_and_dot8_u4_moe(pg1, x1_lo, x1_hi, xs1), static_cast<float>(g_sc[sc_idx1]), acc_g);
                     acc_u = sycl::fma(unpack_and_dot8_u4_moe(pu0, x0_lo, x0_hi, xs0), static_cast<float>(u_sc[sc_idx0]), acc_u);
                     acc_u = sycl::fma(unpack_and_dot8_u4_moe(pu1, x1_lo, x1_hi, xs1), static_cast<float>(u_sc[sc_idx1]), acc_u);
                 }
@@ -159,7 +166,9 @@ sycl::event launch_moe_gate_up_swiglu(
                     const sycl::float4 x_hi = *reinterpret_cast<const sycl::float4*>(x_src + x_off + 16);
                     const float xs = sum_x8_moe(x_lo, x_hi);
                     const std::size_t sc_idx = (GroupSize == 32) ? (c * 4 + sb_local) : c;
-                    acc_g = sycl::fma(unpack_and_dot8_u4_moe(g_u32[c * 16 + lane], x_lo, x_hi, xs), static_cast<float>(g_sc[sc_idx]), acc_g);
+                    if constexpr (Act != MoeActKind::ReLU2) {
+                        acc_g = sycl::fma(unpack_and_dot8_u4_moe(g_u32[c * 16 + lane], x_lo, x_hi, xs), static_cast<float>(g_sc[sc_idx]), acc_g);
+                    }
                     acc_u = sycl::fma(unpack_and_dot8_u4_moe(u_u32[c * 16 + lane], x_lo, x_hi, xs), static_cast<float>(u_sc[sc_idx]), acc_u);
                 }
 
@@ -167,17 +176,20 @@ sycl::event launch_moe_gate_up_swiglu(
                     const float x_lo_v = x_src[sb * 32 + lane];
                     const float x_hi_v = x_src[sb * 32 + 16 + lane];
                     const std::size_t sc_idx = (sb * 32) / GroupSize;
-                    const std::uint8_t bg = qs_gate[row_qs_off + sb * 16 + lane];
+                    if constexpr (Act != MoeActKind::ReLU2) {
+                        const std::uint8_t bg = qs_gate[row_qs_off + sb * 16 + lane];
+                        const float wg_lo = static_cast<float>(static_cast<int>(bg & 0x0Fu) - 8);
+                        const float wg_hi = static_cast<float>(static_cast<int>((bg >> 4) & 0x0Fu) - 8);
+                        acc_g = sycl::fma(wg_lo * x_lo_v + wg_hi * x_hi_v, static_cast<float>(g_sc[sc_idx]), acc_g);
+                    }
                     const std::uint8_t bu = qs_up[row_qs_off + sb * 16 + lane];
-                    const float wg_lo = static_cast<float>(static_cast<int>(bg & 0x0Fu) - 8);
-                    const float wg_hi = static_cast<float>(static_cast<int>((bg >> 4) & 0x0Fu) - 8);
                     const float wu_lo = static_cast<float>(static_cast<int>(bu & 0x0Fu) - 8);
                     const float wu_hi = static_cast<float>(static_cast<int>((bu >> 4) & 0x0Fu) - 8);
-                    acc_g = sycl::fma(wg_lo * x_lo_v + wg_hi * x_hi_v, static_cast<float>(g_sc[sc_idx]), acc_g);
                     acc_u = sycl::fma(wu_lo * x_lo_v + wu_hi * x_hi_v, static_cast<float>(u_sc[sc_idx]), acc_u);
                 }
 
-                const float sum_g = sycl::reduce_over_group(sg, acc_g, sycl::plus<float>());
+                const float sum_g = (Act != MoeActKind::ReLU2)
+                    ? sycl::reduce_over_group(sg, acc_g, sycl::plus<float>()) : 0.0f;
                 const float sum_u = sycl::reduce_over_group(sg, acc_u, sycl::plus<float>());
                 if (lane == 0) {
                     const float gv = sum_g + ((gate_bias != nullptr) ? gate_bias[expert * moe_inter + row] : 0.0f);
@@ -643,12 +655,20 @@ sycl::event moe_gate_up_swiglu_q4_arc_f32(
     bool use_geglu,
     bool use_oai_swiglu,
     const float* gate_bias,
-    const float* up_bias) {
-    if (!is_q4_dtype(W_gate_exps.dtype) || W_gate_exps.dtype != W_up_exps.dtype) {
+    const float* up_bias,
+    bool use_relu_sqr) {
+    if (!is_q4_dtype(W_up_exps.dtype) ||
+        (!use_relu_sqr && (!is_q4_dtype(W_gate_exps.dtype) || W_gate_exps.dtype != W_up_exps.dtype))) {
         throw std::invalid_argument("moe_gate_up_swiglu_q4_arc_f32 requires matching Q4_ARC dtypes.");
     }
     auto dispatch = [&](auto gs_tag) -> sycl::event {
         constexpr std::uint32_t GS = decltype(gs_tag)::value;
+        if (use_relu_sqr) {
+            return launch_moe_gate_up_swiglu<GS, MoeActKind::ReLU2>(
+                q, x_norm, nullptr, nullptr,
+                W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
+                M, top_k, moe_inter, hidden_size, nullptr, up_bias);
+        }
         if (use_oai_swiglu) {
             return launch_moe_gate_up_swiglu<GS, MoeActKind::SwiGLU_OAI>(
                 q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
@@ -666,7 +686,7 @@ sycl::event moe_gate_up_swiglu_q4_arc_f32(
             W_up_exps.q4_qs(), W_up_exps.q4_scales(), topk_ids, out_mid,
             M, top_k, moe_inter, hidden_size, gate_bias, up_bias);
     };
-    if (W_gate_exps.dtype == DType::Q4_ARC_G32) {
+    if (W_up_exps.dtype == DType::Q4_ARC_G32) {
         return dispatch(std::integral_constant<std::uint32_t, 32>{});
     }
     return dispatch(std::integral_constant<std::uint32_t, 128>{});
@@ -933,14 +953,16 @@ sycl::event launch_moe_grouped_dpas_gate_up(
                 auto bu_ptr = bu_slm.template get_multi_ptr<sycl::access::decorated::no>();
                 auto c_ptr = c_slm.template get_multi_ptr<sycl::access::decorated::no>();
 
-                const std::uint8_t* exp_qs_g = qs_gate + expert * exp_qs_bytes;
+                const std::uint8_t* exp_qs_g = (Act != MoeActKind::ReLU2) ? (qs_gate + expert * exp_qs_bytes) : nullptr;
                 const std::uint8_t* exp_qs_u = qs_up + expert * exp_qs_bytes;
-                const sycl::half* exp_sc_g = sc_gate + expert * exp_scales;
+                const sycl::half* exp_sc_g = (Act != MoeActKind::ReLU2) ? (sc_gate + expert * exp_scales) : nullptr;
                 const sycl::half* exp_sc_u = sc_up + expert * exp_scales;
 
                 sycl_mat::joint_matrix<sycl::sub_group, float, sycl_mat::use::accumulator, kTM, kTN> acc_g;
                 sycl_mat::joint_matrix<sycl::sub_group, float, sycl_mat::use::accumulator, kTM, kTN> acc_u;
-                sycl_mat::joint_matrix_fill(sg, acc_g, 0.0f);
+                if constexpr (Act != MoeActKind::ReLU2) {
+                    sycl_mat::joint_matrix_fill(sg, acc_g, 0.0f);
+                }
                 sycl_mat::joint_matrix_fill(sg, acc_u, 0.0f);
 
                 for (std::size_t kt = 0; kt < n_k_tiles; ++kt) {
@@ -976,24 +998,24 @@ sycl::event launch_moe_grouped_dpas_gate_up(
                         if (gn < moe_inter) {
                             const std::size_t sb_global = kt * 2 + sb_in_tile;
                             const std::size_t sc_off = gn * row_scales + (sb_global * 32) / GroupSize;
-                            const auto* g_u32 = reinterpret_cast<const std::uint32_t*>(exp_qs_g + gn * row_qs_bytes);
+                            if constexpr (Act != MoeActKind::ReLU2) {
+                                const auto* g_u32 = reinterpret_cast<const std::uint32_t*>(exp_qs_g + gn * row_qs_bytes);
+                                const std::uint32_t pg = g_u32[sb_global * 4 + u32_in_sb];
+                                const float sg_v = static_cast<float>(exp_sc_g[sc_off]);
+                                bg_h4[dst_base] = sycl::half4(
+                                    sycl::half(static_cast<float>(static_cast<int>( pg        & 0xFu) - 8) * sg_v),
+                                    sycl::half(static_cast<float>(static_cast<int>((pg >>  8) & 0xFu) - 8) * sg_v),
+                                    sycl::half(static_cast<float>(static_cast<int>((pg >> 16) & 0xFu) - 8) * sg_v),
+                                    sycl::half(static_cast<float>(static_cast<int>((pg >> 24) & 0xFu) - 8) * sg_v));
+                                bg_h4[dst_base + 4] = sycl::half4(
+                                    sycl::half(static_cast<float>(static_cast<int>((pg >>  4) & 0xFu) - 8) * sg_v),
+                                    sycl::half(static_cast<float>(static_cast<int>((pg >> 12) & 0xFu) - 8) * sg_v),
+                                    sycl::half(static_cast<float>(static_cast<int>((pg >> 20) & 0xFu) - 8) * sg_v),
+                                    sycl::half(static_cast<float>(static_cast<int>((pg >> 28) & 0xFu) - 8) * sg_v));
+                            }
                             const auto* u_u32 = reinterpret_cast<const std::uint32_t*>(exp_qs_u + gn * row_qs_bytes);
-                            const std::uint32_t pg = g_u32[sb_global * 4 + u32_in_sb];
                             const std::uint32_t pu = u_u32[sb_global * 4 + u32_in_sb];
-                            const float sg_v = static_cast<float>(exp_sc_g[sc_off]);
                             const float su_v = static_cast<float>(exp_sc_u[sc_off]);
-
-                            bg_h4[dst_base] = sycl::half4(
-                                sycl::half(static_cast<float>(static_cast<int>( pg        & 0xFu) - 8) * sg_v),
-                                sycl::half(static_cast<float>(static_cast<int>((pg >>  8) & 0xFu) - 8) * sg_v),
-                                sycl::half(static_cast<float>(static_cast<int>((pg >> 16) & 0xFu) - 8) * sg_v),
-                                sycl::half(static_cast<float>(static_cast<int>((pg >> 24) & 0xFu) - 8) * sg_v));
-                            bg_h4[dst_base + 4] = sycl::half4(
-                                sycl::half(static_cast<float>(static_cast<int>((pg >>  4) & 0xFu) - 8) * sg_v),
-                                sycl::half(static_cast<float>(static_cast<int>((pg >> 12) & 0xFu) - 8) * sg_v),
-                                sycl::half(static_cast<float>(static_cast<int>((pg >> 20) & 0xFu) - 8) * sg_v),
-                                sycl::half(static_cast<float>(static_cast<int>((pg >> 28) & 0xFu) - 8) * sg_v));
-
                             bu_h4[dst_base] = sycl::half4(
                                 sycl::half(static_cast<float>(static_cast<int>( pu        & 0xFu) - 8) * su_v),
                                 sycl::half(static_cast<float>(static_cast<int>((pu >>  8) & 0xFu) - 8) * su_v),
@@ -1005,8 +1027,10 @@ sycl::event launch_moe_grouped_dpas_gate_up(
                                 sycl::half(static_cast<float>(static_cast<int>((pu >> 20) & 0xFu) - 8) * su_v),
                                 sycl::half(static_cast<float>(static_cast<int>((pu >> 28) & 0xFu) - 8) * su_v));
                         } else {
-                            bg_h4[dst_base] = sycl::half4(sycl::half(0.0f));
-                            bg_h4[dst_base + 4] = sycl::half4(sycl::half(0.0f));
+                            if constexpr (Act != MoeActKind::ReLU2) {
+                                bg_h4[dst_base] = sycl::half4(sycl::half(0.0f));
+                                bg_h4[dst_base + 4] = sycl::half4(sycl::half(0.0f));
+                            }
                             bu_h4[dst_base] = sycl::half4(sycl::half(0.0f));
                             bu_h4[dst_base + 4] = sycl::half4(sycl::half(0.0f));
                         }
@@ -1023,13 +1047,15 @@ sycl::event launch_moe_grouped_dpas_gate_up(
                             sycl_mat::joint_matrix<sycl::sub_group, sycl::half, sycl_mat::use::a,
                                                    kTM, kTK, sycl_mat::layout::row_major> sub_a;
                             sycl_mat::joint_matrix<sycl::sub_group, sycl::half, sycl_mat::use::b,
-                                                   kTK, kTN, sycl_mat::layout::col_major> sub_bg;
-                            sycl_mat::joint_matrix<sycl::sub_group, sycl::half, sycl_mat::use::b,
                                                    kTK, kTN, sycl_mat::layout::col_major> sub_bu;
                             sycl_mat::joint_matrix_load(sg, sub_a, a_ptr + a_row * kBK + kk, kBK);
-                            sycl_mat::joint_matrix_load(sg, sub_bg, bg_ptr + b_col * kBK + kk, kBK);
+                            if constexpr (Act != MoeActKind::ReLU2) {
+                                sycl_mat::joint_matrix<sycl::sub_group, sycl::half, sycl_mat::use::b,
+                                                       kTK, kTN, sycl_mat::layout::col_major> sub_bg;
+                                sycl_mat::joint_matrix_load(sg, sub_bg, bg_ptr + b_col * kBK + kk, kBK);
+                                sycl_mat::joint_matrix_mad(sg, acc_g, sub_a, sub_bg, acc_g);
+                            }
                             sycl_mat::joint_matrix_load(sg, sub_bu, bu_ptr + b_col * kBK + kk, kBK);
-                            sycl_mat::joint_matrix_mad(sg, acc_g, sub_a, sub_bg, acc_g);
                             sycl_mat::joint_matrix_mad(sg, acc_u, sub_a, sub_bu, acc_u);
                         }
                     }
@@ -1037,20 +1063,27 @@ sycl::event launch_moe_grouped_dpas_gate_up(
                     sycl::group_barrier(item.get_group());
                 }
 
-                // 4) Epilogue: fuse SwiGLU/GeGLU through per-SG 8x16 SLM tile -> out_mid[mk, row]
+                // 4) Epilogue: fuse SwiGLU/GeGLU/ReLU2 through per-SG 8x16 SLM tile -> out_mid[mk, row]
                 const std::size_t tile_m = sg_m * kTM;
                 if (tile_m >= t_len) return;
                 auto sg_c_ptr = c_ptr + sg_id * (kTM * kTN);
                 const std::size_t gn = n_base + sg_n * kTN + lane;
 
                 float g_vals[kTM];
-                sycl_mat::joint_matrix_store(sg, acc_g, sg_c_ptr, kTN, sycl_mat::layout::row_major);
-                sycl::group_barrier(sg);
-                #pragma unroll
-                for (std::size_t r = 0; r < kTM; ++r) {
-                    g_vals[r] = sg_c_ptr.get()[r * kTN + lane];
+                if constexpr (Act != MoeActKind::ReLU2) {
+                    sycl_mat::joint_matrix_store(sg, acc_g, sg_c_ptr, kTN, sycl_mat::layout::row_major);
+                    sycl::group_barrier(sg);
+                    #pragma unroll
+                    for (std::size_t r = 0; r < kTM; ++r) {
+                        g_vals[r] = sg_c_ptr.get()[r * kTN + lane];
+                    }
+                    sycl::group_barrier(sg);
+                } else {
+                    #pragma unroll
+                    for (std::size_t r = 0; r < kTM; ++r) {
+                        g_vals[r] = 0.0f;
+                    }
                 }
-                sycl::group_barrier(sg);
 
                 sycl_mat::joint_matrix_store(sg, acc_u, sg_c_ptr, kTN, sycl_mat::layout::row_major);
                 sycl::group_barrier(sg);
@@ -1366,9 +1399,10 @@ sycl::event launch_moe_grouped_gate_up(
 
                 const std::size_t row_qs_off = expert * exp_qs_bytes + row * row_qs_bytes;
                 const std::size_t row_sc_off = expert * exp_scales + row * row_scales;
-                const auto* g_u32 = reinterpret_cast<const std::uint32_t*>(qs_gate + row_qs_off);
+                const auto* g_u32 = (Act != MoeActKind::ReLU2)
+                    ? reinterpret_cast<const std::uint32_t*>(qs_gate + row_qs_off) : nullptr;
                 const auto* u_u32 = reinterpret_cast<const std::uint32_t*>(qs_up + row_qs_off);
-                const sycl::half* g_sc = sc_gate + row_sc_off;
+                const sycl::half* g_sc = (Act != MoeActKind::ReLU2) ? (sc_gate + row_sc_off) : nullptr;
                 const sycl::half* u_sc = sc_up + row_sc_off;
 
                 float acc_g[kTileT];
@@ -1381,20 +1415,23 @@ sycl::event launch_moe_grouped_gate_up(
 
                 for (std::size_t c = 0; c < chunks128; ++c) {
                     // Load Q4 gate + up weights ONCE from DRAM and reuse across all t_len tokens!
-                    const std::uint32_t pg = g_u32[c * 16 + lane];
-                    const std::uint32_t pu = u_u32[c * 16 + lane];
                     const std::size_t sc_idx = (GroupSize == 32) ? (c * 4 + sb_local) : c;
-                    const float sg_v = static_cast<float>(g_sc[sc_idx]);
+                    float wg_lo0 = 0.0f, wg_lo1 = 0.0f, wg_lo2 = 0.0f, wg_lo3 = 0.0f;
+                    float wg_hi0 = 0.0f, wg_hi1 = 0.0f, wg_hi2 = 0.0f, wg_hi3 = 0.0f;
+                    if constexpr (Act != MoeActKind::ReLU2) {
+                        const std::uint32_t pg = g_u32[c * 16 + lane];
+                        const float sg_v = static_cast<float>(g_sc[sc_idx]);
+                        wg_lo0 = static_cast<float>(static_cast<int>( pg        & 0xFu) - 8) * sg_v;
+                        wg_lo1 = static_cast<float>(static_cast<int>((pg >>  8) & 0xFu) - 8) * sg_v;
+                        wg_lo2 = static_cast<float>(static_cast<int>((pg >> 16) & 0xFu) - 8) * sg_v;
+                        wg_lo3 = static_cast<float>(static_cast<int>((pg >> 24) & 0xFu) - 8) * sg_v;
+                        wg_hi0 = static_cast<float>(static_cast<int>((pg >>  4) & 0xFu) - 8) * sg_v;
+                        wg_hi1 = static_cast<float>(static_cast<int>((pg >> 12) & 0xFu) - 8) * sg_v;
+                        wg_hi2 = static_cast<float>(static_cast<int>((pg >> 20) & 0xFu) - 8) * sg_v;
+                        wg_hi3 = static_cast<float>(static_cast<int>((pg >> 28) & 0xFu) - 8) * sg_v;
+                    }
+                    const std::uint32_t pu = u_u32[c * 16 + lane];
                     const float su_v = static_cast<float>(u_sc[sc_idx]);
-
-                    const float wg_lo0 = static_cast<float>(static_cast<int>( pg        & 0xFu) - 8) * sg_v;
-                    const float wg_lo1 = static_cast<float>(static_cast<int>((pg >>  8) & 0xFu) - 8) * sg_v;
-                    const float wg_lo2 = static_cast<float>(static_cast<int>((pg >> 16) & 0xFu) - 8) * sg_v;
-                    const float wg_lo3 = static_cast<float>(static_cast<int>((pg >> 24) & 0xFu) - 8) * sg_v;
-                    const float wg_hi0 = static_cast<float>(static_cast<int>((pg >>  4) & 0xFu) - 8) * sg_v;
-                    const float wg_hi1 = static_cast<float>(static_cast<int>((pg >> 12) & 0xFu) - 8) * sg_v;
-                    const float wg_hi2 = static_cast<float>(static_cast<int>((pg >> 20) & 0xFu) - 8) * sg_v;
-                    const float wg_hi3 = static_cast<float>(static_cast<int>((pg >> 28) & 0xFu) - 8) * sg_v;
 
                     const float wu_lo0 = static_cast<float>(static_cast<int>( pu        & 0xFu) - 8) * su_v;
                     const float wu_lo1 = static_cast<float>(static_cast<int>((pu >>  8) & 0xFu) - 8) * su_v;
@@ -1421,10 +1458,12 @@ sycl::event launch_moe_grouped_gate_up(
                             const float xh2 = static_cast<float>(h_hi.z());
                             const float xh3 = static_cast<float>(h_hi.w());
 
-                            acc_g[t] = sycl::fma(wg_lo0, xl0, sycl::fma(wg_lo1, xl1,
-                                       sycl::fma(wg_lo2, xl2, sycl::fma(wg_lo3, xl3,
-                                       sycl::fma(wg_hi0, xh0, sycl::fma(wg_hi1, xh1,
-                                       sycl::fma(wg_hi2, xh2, sycl::fma(wg_hi3, xh3, acc_g[t]))))))));
+                            if constexpr (Act != MoeActKind::ReLU2) {
+                                acc_g[t] = sycl::fma(wg_lo0, xl0, sycl::fma(wg_lo1, xl1,
+                                           sycl::fma(wg_lo2, xl2, sycl::fma(wg_lo3, xl3,
+                                           sycl::fma(wg_hi0, xh0, sycl::fma(wg_hi1, xh1,
+                                           sycl::fma(wg_hi2, xh2, sycl::fma(wg_hi3, xh3, acc_g[t]))))))));
+                            }
                             acc_u[t] = sycl::fma(wu_lo0, xl0, sycl::fma(wu_lo1, xl1,
                                        sycl::fma(wu_lo2, xl2, sycl::fma(wu_lo3, xl3,
                                        sycl::fma(wu_hi0, xh0, sycl::fma(wu_hi1, xh1,
@@ -1435,12 +1474,15 @@ sycl::event launch_moe_grouped_gate_up(
 
                 for (std::size_t sb = tail_sb32_start; sb < total_sb32; ++sb) {
                     const std::size_t sc_idx = (sb * 32) / GroupSize;
-                    const std::uint8_t bg = qs_gate[row_qs_off + sb * 16 + lane];
+                    float wg_lo = 0.0f, wg_hi = 0.0f;
+                    if constexpr (Act != MoeActKind::ReLU2) {
+                        const std::uint8_t bg = qs_gate[row_qs_off + sb * 16 + lane];
+                        const float sg_v = static_cast<float>(g_sc[sc_idx]);
+                        wg_lo = static_cast<float>(static_cast<int>(bg & 0x0Fu) - 8) * sg_v;
+                        wg_hi = static_cast<float>(static_cast<int>((bg >> 4) & 0x0Fu) - 8) * sg_v;
+                    }
                     const std::uint8_t bu = qs_up[row_qs_off + sb * 16 + lane];
-                    const float sg_v = static_cast<float>(g_sc[sc_idx]);
                     const float su_v = static_cast<float>(u_sc[sc_idx]);
-                    const float wg_lo = static_cast<float>(static_cast<int>(bg & 0x0Fu) - 8) * sg_v;
-                    const float wg_hi = static_cast<float>(static_cast<int>((bg >> 4) & 0x0Fu) - 8) * sg_v;
                     const float wu_lo = static_cast<float>(static_cast<int>(bu & 0x0Fu) - 8) * su_v;
                     const float wu_hi = static_cast<float>(static_cast<int>((bu >> 4) & 0x0Fu) - 8) * su_v;
                     #pragma unroll
@@ -1449,7 +1491,9 @@ sycl::event launch_moe_grouped_gate_up(
                             const sycl::half* xt = x_src + t * hidden_size;
                             const float xl = static_cast<float>(xt[sb * 32 + lane]);
                             const float xh = static_cast<float>(xt[sb * 32 + 16 + lane]);
-                            acc_g[t] = sycl::fma(wg_lo, xl, sycl::fma(wg_hi, xh, acc_g[t]));
+                            if constexpr (Act != MoeActKind::ReLU2) {
+                                acc_g[t] = sycl::fma(wg_lo, xl, sycl::fma(wg_hi, xh, acc_g[t]));
+                            }
                             acc_u[t] = sycl::fma(wu_lo, xl, sycl::fma(wu_hi, xh, acc_u[t]));
                         }
                     }
@@ -1458,7 +1502,8 @@ sycl::event launch_moe_grouped_gate_up(
                 #pragma unroll
                 for (std::size_t t = 0; t < kTileT; ++t) {
                     if (t < t_len) {
-                        const float sum_g = sycl::reduce_over_group(sg, acc_g[t], sycl::plus<float>());
+                        const float sum_g = (Act != MoeActKind::ReLU2)
+                            ? sycl::reduce_over_group(sg, acc_g[t], sycl::plus<float>()) : 0.0f;
                         const float sum_u = sycl::reduce_over_group(sg, acc_u[t], sycl::plus<float>());
                         if (lane == 0) {
                             const std::size_t mk = static_cast<std::size_t>(mk_slm[t]);
@@ -1666,14 +1711,22 @@ sycl::event moe_grouped_gate_up_swiglu_q4_arc_f32(
     bool use_geglu,
     bool use_oai_swiglu,
     const float* gate_bias,
-    const float* up_bias) {
-    if (!is_q4_dtype(W_gate_exps.dtype) || W_gate_exps.dtype != W_up_exps.dtype) {
+    const float* up_bias,
+    bool use_relu_sqr) {
+    if (!is_q4_dtype(W_up_exps.dtype) ||
+        (!use_relu_sqr && (!is_q4_dtype(W_gate_exps.dtype) || W_gate_exps.dtype != W_up_exps.dtype))) {
         throw std::invalid_argument("moe_grouped_gate_up_swiglu_q4_arc_f32 requires matching Q4_ARC dtypes.");
     }
 #ifdef SYCL_EXT_ONEAPI_MATRIX
     if ((hidden_size % 64) == 0 && q.get_device().has(sycl::aspect::fp16)) {
         auto dispatch_dpas = [&](auto gs_tag) -> sycl::event {
             constexpr std::uint32_t GS = decltype(gs_tag)::value;
+            if (use_relu_sqr) {
+                return launch_moe_grouped_dpas_gate_up<GS, MoeActKind::ReLU2>(
+                    q, x_norm, nullptr, nullptr,
+                    W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
+                    M, top_k, n_experts, moe_inter, hidden_size, nullptr, up_bias);
+            }
             if (use_oai_swiglu) {
                 return launch_moe_grouped_dpas_gate_up<GS, MoeActKind::SwiGLU_OAI>(
                     q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
@@ -1691,7 +1744,7 @@ sycl::event moe_grouped_gate_up_swiglu_q4_arc_f32(
                 W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
                 M, top_k, n_experts, moe_inter, hidden_size, gate_bias, up_bias);
         };
-        if (W_gate_exps.dtype == DType::Q4_ARC_G32) {
+        if (W_up_exps.dtype == DType::Q4_ARC_G32) {
             return dispatch_dpas(std::integral_constant<std::uint32_t, 32>{});
         }
         return dispatch_dpas(std::integral_constant<std::uint32_t, 128>{});
@@ -1699,6 +1752,12 @@ sycl::event moe_grouped_gate_up_swiglu_q4_arc_f32(
 #endif
     auto dispatch_fb = [&](auto gs_tag) -> sycl::event {
         constexpr std::uint32_t GS = decltype(gs_tag)::value;
+        if (use_relu_sqr) {
+            return launch_moe_grouped_gate_up<GS, MoeActKind::ReLU2>(
+                q, x_norm, nullptr, nullptr,
+                W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
+                M, top_k, n_experts, moe_inter, hidden_size, nullptr, up_bias);
+        }
         if (use_oai_swiglu) {
             return launch_moe_grouped_gate_up<GS, MoeActKind::SwiGLU_OAI>(
                 q, x_norm, W_gate_exps.q4_qs(), W_gate_exps.q4_scales(),
@@ -1716,7 +1775,7 @@ sycl::event moe_grouped_gate_up_swiglu_q4_arc_f32(
             W_up_exps.q4_qs(), W_up_exps.q4_scales(), scratch, out_mid,
             M, top_k, n_experts, moe_inter, hidden_size, gate_bias, up_bias);
     };
-    if (W_gate_exps.dtype == DType::Q4_ARC_G32) {
+    if (W_up_exps.dtype == DType::Q4_ARC_G32) {
         return dispatch_fb(std::integral_constant<std::uint32_t, 32>{});
     }
     return dispatch_fb(std::integral_constant<std::uint32_t, 128>{});
@@ -1783,11 +1842,16 @@ sycl::event moe_cache_upload_experts(
     std::size_t dn_sc_bytes) {
     if (n_batch == 0) return sycl::event{};
 
+    const bool has_gate = (src_g_qs != nullptr && dst_g_qs != nullptr);
+    const std::size_t g_qs_b = has_gate ? gu_qs_bytes : 0;
+    const std::size_t g_sc_b = has_gate ? gu_sc_bytes : 0;
+    const std::size_t g_qs_v = g_qs_b >> 4;
+    const std::size_t g_sc_v = g_sc_b >> 4;
     const std::size_t gu_qs_v = gu_qs_bytes >> 4;
     const std::size_t gu_sc_v = gu_sc_bytes >> 4;
     const std::size_t dn_qs_v = dn_qs_bytes >> 4;
     const std::size_t dn_sc_v = dn_sc_bytes >> 4;
-    const std::size_t per_exp_v = 2 * (gu_qs_v + gu_sc_v) + dn_qs_v + dn_sc_v;
+    const std::size_t per_exp_v = g_qs_v + g_sc_v + gu_qs_v + gu_sc_v + dn_qs_v + dn_sc_v;
     const bool aligned16 =
         ((gu_qs_bytes | gu_sc_bytes | dn_qs_bytes | dn_sc_bytes) & 15u) == 0u;
 
@@ -1797,8 +1861,8 @@ sycl::event moe_cache_upload_experts(
     const std::size_t threads_per_exp = wgs_per_exp * kWgSize;
 
     if (aligned16) {
-        const std::size_t off1 = gu_qs_v;
-        const std::size_t off2 = off1 + gu_sc_v;
+        const std::size_t off1 = g_qs_v;
+        const std::size_t off2 = off1 + g_sc_v;
         const std::size_t off3 = off2 + gu_qs_v;
         const std::size_t off4 = off3 + gu_sc_v;
         const std::size_t off5 = off4 + dn_qs_v;
@@ -1812,15 +1876,15 @@ sycl::event moe_cache_upload_experts(
                     const std::size_t tid = local_wg * kWgSize + item.get_local_linear_id();
                     const std::size_t dst_slot = static_cast<std::size_t>(dst_slots[b]);
 
-                    const auto* sg_qs = reinterpret_cast<const sycl::uint4*>(src_g_qs + b * gu_qs_bytes);
-                    const auto* sg_sc = reinterpret_cast<const sycl::uint4*>(src_g_sc + b * gu_sc_bytes);
+                    const auto* sg_qs = has_gate ? reinterpret_cast<const sycl::uint4*>(src_g_qs + b * gu_qs_bytes) : nullptr;
+                    const auto* sg_sc = has_gate ? reinterpret_cast<const sycl::uint4*>(src_g_sc + b * gu_sc_bytes) : nullptr;
                     const auto* su_qs = reinterpret_cast<const sycl::uint4*>(src_u_qs + b * gu_qs_bytes);
                     const auto* su_sc = reinterpret_cast<const sycl::uint4*>(src_u_sc + b * gu_sc_bytes);
                     const auto* sd_qs = reinterpret_cast<const sycl::uint4*>(src_d_qs + b * dn_qs_bytes);
                     const auto* sd_sc = reinterpret_cast<const sycl::uint4*>(src_d_sc + b * dn_sc_bytes);
 
-                    auto* dg_qs = reinterpret_cast<sycl::uint4*>(dst_g_qs + dst_slot * gu_qs_bytes);
-                    auto* dg_sc = reinterpret_cast<sycl::uint4*>(dst_g_sc + dst_slot * gu_sc_bytes);
+                    auto* dg_qs = has_gate ? reinterpret_cast<sycl::uint4*>(dst_g_qs + dst_slot * gu_qs_bytes) : nullptr;
+                    auto* dg_sc = has_gate ? reinterpret_cast<sycl::uint4*>(dst_g_sc + dst_slot * gu_sc_bytes) : nullptr;
                     auto* du_qs = reinterpret_cast<sycl::uint4*>(dst_u_qs + dst_slot * gu_qs_bytes);
                     auto* du_sc = reinterpret_cast<sycl::uint4*>(dst_u_sc + dst_slot * gu_sc_bytes);
                     auto* dd_qs = reinterpret_cast<sycl::uint4*>(dst_d_qs + dst_slot * dn_qs_bytes);
@@ -1846,9 +1910,9 @@ sycl::event moe_cache_upload_experts(
     }
 
     // Portable byte fallback if any slice isn't 16-byte aligned
-    const std::size_t per_exp_b = 2 * (gu_qs_bytes + gu_sc_bytes) + dn_qs_bytes + dn_sc_bytes;
-    const std::size_t o1 = gu_qs_bytes;
-    const std::size_t o2 = o1 + gu_sc_bytes;
+    const std::size_t per_exp_b = g_qs_b + g_sc_b + gu_qs_bytes + gu_sc_bytes + dn_qs_bytes + dn_sc_bytes;
+    const std::size_t o1 = g_qs_b;
+    const std::size_t o2 = o1 + g_sc_b;
     const std::size_t o3 = o2 + gu_qs_bytes;
     const std::size_t o4 = o3 + gu_sc_bytes;
     const std::size_t o5 = o4 + dn_qs_bytes;

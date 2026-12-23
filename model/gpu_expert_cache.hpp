@@ -45,14 +45,15 @@ public:
     static std::uint64_t expert_bytes_for(
         DType dtype,
         std::size_t hidden_size,
-        std::size_t moe_inter) noexcept {
+        std::size_t moe_inter,
+        bool has_gate = true) noexcept {
         if (!is_q4_dtype(dtype)) return 0;
         const std::uint32_t gs = (dtype == DType::Q4_ARC_G32) ? 32u : 128u;
         const std::uint64_t gu_qs = static_cast<std::uint64_t>(moe_inter) * (hidden_size >> 1);
         const std::uint64_t gu_sc = static_cast<std::uint64_t>(moe_inter) * (hidden_size / gs) * sizeof(sycl::half);
         const std::uint64_t dn_qs = static_cast<std::uint64_t>(hidden_size) * (moe_inter >> 1);
         const std::uint64_t dn_sc = static_cast<std::uint64_t>(hidden_size) * (moe_inter / gs) * sizeof(sycl::half);
-        return 2ULL * (gu_qs + gu_sc) + (dn_qs + dn_sc);
+        return (has_gate ? 2ULL : 1ULL) * (gu_qs + gu_sc) + (dn_qs + dn_sc);
     }
 
     void init(
@@ -64,7 +65,8 @@ public:
         std::size_t moe_inter,
         std::size_t num_slots,
         std::size_t max_mk,
-        MemoryTracker* tracker = nullptr) {
+        MemoryTracker* tracker = nullptr,
+        bool has_gate = true) {
         if (!is_q4_dtype(dtype)) {
             throw std::invalid_argument("GpuExpertCache requires Q4_ARC_G32 or Q4_ARC_G128.");
         }
@@ -73,6 +75,7 @@ public:
         }
 
         dtype_ = dtype;
+        has_gate_ = has_gate;
         n_layers_ = n_layers;
         n_experts_ = n_experts;
         hidden_size_ = hidden_size;
@@ -87,9 +90,11 @@ public:
 
         const std::size_t gate_total = num_slots_ * (gu_exp_qs_bytes_ + gu_exp_sc_bytes_);
         const std::size_t down_total = num_slots_ * (dn_exp_qs_bytes_ + dn_exp_sc_bytes_);
-        pool_bytes_ = 2ULL * gate_total + down_total;
+        pool_bytes_ = (has_gate_ ? 2ULL : 1ULL) * gate_total + down_total;
 
-        gate_buf_ = UsmBuffer::allocate(ctx, gate_total, AllocKind::Device, tracker, "moe_gpu_cache_gate");
+        if (has_gate_) {
+            gate_buf_ = UsmBuffer::allocate(ctx, gate_total, AllocKind::Device, tracker, "moe_gpu_cache_gate");
+        }
         up_buf_ = UsmBuffer::allocate(ctx, gate_total, AllocKind::Device, tracker, "moe_gpu_cache_up");
         down_buf_ = UsmBuffer::allocate(ctx, down_total, AllocKind::Device, tracker, "moe_gpu_cache_down");
         slot_ids_buf_ = UsmBuffer::allocate(
@@ -99,8 +104,8 @@ public:
         staging_cap_ = std::min<std::size_t>(kStagingSlots, num_slots_);
         const auto align64 = [](std::size_t n) -> std::size_t { return (n + 63u) & ~std::size_t{63u}; };
         stg_off_g_qs_ = 0;
-        stg_off_g_sc_ = stg_off_g_qs_ + align64(staging_cap_ * gu_exp_qs_bytes_);
-        stg_off_u_qs_ = stg_off_g_sc_ + align64(staging_cap_ * gu_exp_sc_bytes_);
+        stg_off_g_sc_ = has_gate_ ? (stg_off_g_qs_ + align64(staging_cap_ * gu_exp_qs_bytes_)) : 0;
+        stg_off_u_qs_ = has_gate_ ? (stg_off_g_sc_ + align64(staging_cap_ * gu_exp_sc_bytes_)) : 0;
         stg_off_u_sc_ = stg_off_u_qs_ + align64(staging_cap_ * gu_exp_qs_bytes_);
         stg_off_d_qs_ = stg_off_u_sc_ + align64(staging_cap_ * gu_exp_sc_bytes_);
         stg_off_d_sc_ = stg_off_d_qs_ + align64(staging_cap_ * dn_exp_qs_bytes_);
@@ -109,9 +114,13 @@ public:
         staging_slots_buf_ = UsmBuffer::allocate(
             ctx, staging_cap_ * sizeof(std::int32_t), AllocKind::Host, tracker, "moe_cache_stg_slots");
 
-        gate_tv_ = TensorView{
-            "moe_cache_gate", dtype_, 3, {num_slots_, moe_inter_, hidden_size_, 1},
-            gate_buf_.data(), gate_total};
+        if (has_gate_) {
+            gate_tv_ = TensorView{
+                "moe_cache_gate", dtype_, 3, {num_slots_, moe_inter_, hidden_size_, 1},
+                gate_buf_.data(), gate_total};
+        } else {
+            gate_tv_ = TensorView{};
+        }
         up_tv_ = TensorView{
             "moe_cache_up", dtype_, 3, {num_slots_, moe_inter_, hidden_size_, 1},
             up_buf_.data(), gate_total};
@@ -239,23 +248,23 @@ public:
             }
             occupied_slots_.store(occ, std::memory_order_relaxed);
 
-            auto* dst_g_qs = gate_buf_.as<std::uint8_t>();
-            auto* dst_g_sc = dst_g_qs + num_slots_ * gu_exp_qs_bytes_;
+            auto* dst_g_qs = has_gate_ ? gate_buf_.as<std::uint8_t>() : nullptr;
+            auto* dst_g_sc = has_gate_ ? (dst_g_qs + num_slots_ * gu_exp_qs_bytes_) : nullptr;
             auto* dst_u_qs = up_buf_.as<std::uint8_t>();
             auto* dst_u_sc = dst_u_qs + num_slots_ * gu_exp_qs_bytes_;
             auto* dst_d_qs = down_buf_.as<std::uint8_t>();
             auto* dst_d_sc = dst_d_qs + num_slots_ * dn_exp_qs_bytes_;
 
-            const auto* src_g_qs = mmap_gate.q4_qs();
-            const auto* src_g_sc = reinterpret_cast<const std::uint8_t*>(mmap_gate.q4_scales());
+            const auto* src_g_qs = has_gate_ ? mmap_gate.q4_qs() : nullptr;
+            const auto* src_g_sc = has_gate_ ? reinterpret_cast<const std::uint8_t*>(mmap_gate.q4_scales()) : nullptr;
             const auto* src_u_qs = mmap_up.q4_qs();
             const auto* src_u_sc = reinterpret_cast<const std::uint8_t*>(mmap_up.q4_scales());
             const auto* src_d_qs = mmap_down.q4_qs();
             const auto* src_d_sc = reinterpret_cast<const std::uint8_t*>(mmap_down.q4_scales());
 
             auto* stg_base = staging_host_buf_.as<std::uint8_t>();
-            auto* stg_g_qs = stg_base + stg_off_g_qs_;
-            auto* stg_g_sc = stg_base + stg_off_g_sc_;
+            auto* stg_g_qs = has_gate_ ? (stg_base + stg_off_g_qs_) : nullptr;
+            auto* stg_g_sc = has_gate_ ? (stg_base + stg_off_g_sc_) : nullptr;
             auto* stg_u_qs = stg_base + stg_off_u_qs_;
             auto* stg_u_sc = stg_base + stg_off_u_sc_;
             auto* stg_d_qs = stg_base + stg_off_d_qs_;
@@ -267,8 +276,10 @@ public:
                 auto copy_one = [&](std::size_t b) {
                     const std::size_t e = miss_exps_[off + b];
                     stg_slots[b] = miss_dst_slots_[off + b];
-                    std::memcpy(stg_g_qs + b * gu_exp_qs_bytes_, src_g_qs + e * gu_exp_qs_bytes_, gu_exp_qs_bytes_);
-                    std::memcpy(stg_g_sc + b * gu_exp_sc_bytes_, src_g_sc + e * gu_exp_sc_bytes_, gu_exp_sc_bytes_);
+                    if (has_gate_) {
+                        std::memcpy(stg_g_qs + b * gu_exp_qs_bytes_, src_g_qs + e * gu_exp_qs_bytes_, gu_exp_qs_bytes_);
+                        std::memcpy(stg_g_sc + b * gu_exp_sc_bytes_, src_g_sc + e * gu_exp_sc_bytes_, gu_exp_sc_bytes_);
+                    }
                     std::memcpy(stg_u_qs + b * gu_exp_qs_bytes_, src_u_qs + e * gu_exp_qs_bytes_, gu_exp_qs_bytes_);
                     std::memcpy(stg_u_sc + b * gu_exp_sc_bytes_, src_u_sc + e * gu_exp_sc_bytes_, gu_exp_sc_bytes_);
                     std::memcpy(stg_d_qs + b * dn_exp_qs_bytes_, src_d_qs + e * dn_exp_qs_bytes_, dn_exp_qs_bytes_);
@@ -338,6 +349,7 @@ private:
     }
 
     bool enabled_ = false;
+    bool has_gate_ = true;
     DType dtype_ = DType::Q4_ARC_G128;
     std::size_t n_layers_ = 0;
     std::size_t n_experts_ = 0;

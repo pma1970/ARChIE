@@ -1041,7 +1041,8 @@ RenderedChatPrompt render_qwen35_chat_prompt(
     bool is_qwen3_coder,
     const std::string& default_reasoning_effort,
     bool is_gpt_oss,
-    bool is_glm4) {
+    bool is_glm4,
+    bool is_nemotron) {
     const auto* msgs_v = request_obj.find("messages");
     if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
         throw std::invalid_argument("Request JSON missing non-empty 'messages' array.");
@@ -1171,13 +1172,17 @@ RenderedChatPrompt render_qwen35_chat_prompt(
 
     if (has_tools) {
         p.append("<|im_start|>system\n");
-        if (is_qwen3_coder) {
+        if (is_qwen3_coder || is_nemotron) {
             if (!first_sys.empty()) {
                 p.append(first_sys);
+                p.append(is_nemotron ? "\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>"
+                                     : "\n\nYou have access to the following functions:\n\n<tools>");
+            } else if (is_nemotron) {
+                p.append("# Tools\n\nYou have access to the following functions:\n\n<tools>");
             } else {
-                p.append("You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.");
+                p.append("You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks."
+                         "\n\nYou have access to the following functions:\n\n<tools>");
             }
-            p.append("\n\nYou have access to the following functions:\n\n<tools>");
             for (const auto& tool : tools_v->as_array()) {
                 append_qwen3_coder_tool_xml(p, tool);
             }
@@ -1308,6 +1313,15 @@ RenderedChatPrompt render_qwen35_chat_prompt(
         // Exact official Qwen 4 GGUF chat_template: `<think>` (on) or `<think></think>` (off), NO extra newlines!
         if (enable_thinking) {
             p.append("<think>");
+            res.starts_in_thinking = true;
+        } else {
+            p.append("<think></think>");
+            res.starts_in_thinking = false;
+        }
+    } else if (is_nemotron) {
+        // Exact official Nemotron-3-Nano GGUF chat_template: `<think>\n` (on) or `<think></think>` (off)
+        if (enable_thinking) {
+            p.append("<think>\n");
             res.starts_in_thinking = true;
         } else {
             p.append("<think></think>");

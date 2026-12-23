@@ -75,6 +75,9 @@ for %%F in ("%MODELS_DIR%\*.q4arc") do (
     set "IS_GLM4=0"
     echo %%~nF | findstr /I "glm-4" >nul && set "IS_GLM4=1"
 
+    set "IS_NEMO=0"
+    echo %%~nF | findstr /I "nemotron" >nul && set "IS_NEMO=1"
+
     set "TAG="
     if "!IS_Q4!"=="1" (
         set "DEF_S=32768"
@@ -91,6 +94,9 @@ for %%F in ("%MODELS_DIR%\*.q4arc") do (
     ) else if "!IS_GLM4!"=="1" (
         set "DEF_S=32768"
         set "TAG= +MLA +MoE64x4"
+    ) else if "!IS_NEMO!"=="1" (
+        set "DEF_S=65536"
+        set "TAG= +Mamba2 +NoPE +MoE128x6"
     ) else if "!IS_Q3C!"=="1" (
         set "DEF_S=32768"
         set "TAG= +Coder-MoE"

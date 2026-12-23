@@ -14,7 +14,7 @@ HybridSequenceState::HybridSequenceState(
       attn_layer_map_(cfg.n_layers, -1),
       ssm_layer_map_(cfg.n_layers, -1) {
     kv_layer_bytes_ = cfg_.max_seq_len * cfg_.n_kv_heads * cfg_.attn_head_dim * sizeof(sycl::half);
-    ssm_layer_bytes_ = cfg_.ssm_n_v_heads * cfg_.ssm_head_dim * cfg_.ssm_head_dim * sizeof(float);
+    ssm_layer_bytes_ = cfg_.ssm_n_v_heads * cfg_.ssm_head_dim * cfg_.effective_ssm_state_size() * sizeof(float);
     conv_layer_bytes_ = (cfg_.ssm_conv_kernel - 1) * cfg_.ssm_conv_channels * sizeof(float);
 
     const bool has_qsa = (cfg_.qsa_kpool > 0 && cfg_.qsa_idx_dim > 0);
@@ -49,7 +49,7 @@ HybridSequenceState::HybridSequenceState(
                     ctx, qsa_pool_bytes, AllocKind::Device, tracker, "qsa_k_pool_" + std::to_string(l)));
                 total_kv_bytes += qsa_raw_bytes + qsa_pool_bytes;
             }
-        } else {
+        } else if (cfg_.is_ssm_layer(l)) {
             ssm_layer_map_[l] = static_cast<int>(n_ssm++);
             ssm_states_.push_back(UsmBuffer::allocate(
                 ctx, ssm_layer_bytes_, AllocKind::Device, tracker, "ssm_state_" + std::to_string(l)));
@@ -285,7 +285,7 @@ bool PrefixStateCache::supports_partial_lcp() const noexcept {
     const auto& cfg = snapshot_.config();
     if (cfg.is_gemma4 || cfg.ple_conv_channels > 0) return false;
     for (std::size_t l = 0; l < cfg.n_layers; ++l) {
-        if (!cfg.is_full_attention_layer(l)) return false;
+        if (cfg.is_ssm_layer(l)) return false;
     }
     return true;
 }
@@ -372,12 +372,12 @@ SpecCheckpointBuffer::SpecCheckpointBuffer(
     : cfg_(cfg),
       max_draft_(max_draft),
       ssm_layer_map_(cfg.n_layers, -1) {
-    ssm_layer_bytes_ = cfg_.ssm_n_v_heads * cfg_.ssm_head_dim * cfg_.ssm_head_dim * sizeof(float);
+    ssm_layer_bytes_ = cfg_.ssm_n_v_heads * cfg_.ssm_head_dim * cfg_.effective_ssm_state_size() * sizeof(float);
     conv_layer_bytes_ = (cfg_.ssm_conv_kernel - 1) * cfg_.ssm_conv_channels * sizeof(float);
 
     std::size_t n_ssm = 0;
     for (std::size_t l = 0; l < cfg_.n_layers; ++l) {
-        if (!cfg_.is_full_attention_layer(l)) {
+        if (cfg_.is_ssm_layer(l)) {
             ssm_layer_map_[l] = static_cast<int>(n_ssm++);
             ssm_histories_.push_back(UsmBuffer::allocate(
                 ctx, max_draft_ * ssm_layer_bytes_, AllocKind::Device, tracker, "spec_ssm_hist"));

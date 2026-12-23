@@ -84,12 +84,24 @@ struct Qwen35Config {
     std::size_t attn_head_dim_mla_v = 0;  // 256
     std::size_t leading_dense_layers = 0; // 1 (blk.0 is dense FFN)
     std::size_t expert_gating_func = 0;   // 2 = SIGMOID, 1 = SOFTMAX
-    float expert_weights_scale = 1.0f;    // 1.8
+    float expert_weights_scale = 1.0f;    // 1.8 (GLM-4.7) / 2.5 (Nemotron-3-Nano)
     bool expert_weights_norm = true;
     std::size_t shared_expert_count = 0;  // 1
 
+    // Nemotron-H Hybrid (Mamba-2 SSM + NoPE GQA + ReLU^2 MoE):
+    //   0 = MoE/MLP layer, 1 = Attention layer (KV cache), 2 = Mamba-2 SSM layer
+    std::vector<std::uint8_t> nemotron_layer_kind;
+
     bool is_moe() const noexcept { return expert_count > 0; }
-    bool layer_is_moe(std::size_t layer) const noexcept { return is_moe() && layer >= leading_dense_layers; }
+    bool is_nemotron_h() const noexcept {
+        return architecture == "nemotron_h_moe" || architecture == "nemotron_h";
+    }
+    bool layer_is_moe(std::size_t layer) const noexcept {
+        if (is_nemotron_h()) {
+            return is_moe() && layer < nemotron_layer_kind.size() && nemotron_layer_kind[layer] == 0;
+        }
+        return is_moe() && layer >= leading_dense_layers;
+    }
     bool is_qwen4() const noexcept { return hc_mult > 1; }
     bool is_gemma4() const noexcept { return architecture == "gemma4"; }
     bool is_qwen3_moe() const noexcept { return architecture == "qwen3moe"; }
@@ -98,6 +110,9 @@ struct Qwen35Config {
     bool has_qsa() const noexcept { return qsa_kpool > 0 && qsa_idx_heads > 0 && qsa_idx_dim > 0 && qsa_top_k > 0; }
 
     bool is_full_attention_layer(std::size_t layer) const noexcept {
+        if (is_nemotron_h()) {
+            return layer < nemotron_layer_kind.size() && nemotron_layer_kind[layer] == 1;
+        }
         if (is_gemma4() || is_qwen3_moe() || is_gpt_oss() || is_deepseek2()) return true;
         return ((layer + 1) % full_attention_interval) == 0;
     }
@@ -117,6 +132,14 @@ struct Qwen35Config {
         sc.ssm_head_dim = ssm_state_size;
         sc.ssm_conv_channels = 2 * ssm_group_count * ssm_state_size + ssm_inner_size;
         sc.ssm_conv_kernel = ssm_conv_kernel;
+        if (is_nemotron_h()) {
+            sc.layer_kind = nemotron_layer_kind;
+            sc.ssm_n_v_heads = ssm_time_step_rank;
+            sc.ssm_head_dim = (ssm_time_step_rank > 0) ? (ssm_inner_size / ssm_time_step_rank) : 64;
+            sc.ssm_state_size = ssm_state_size;
+            sc.ssm_conv_channels = ssm_inner_size + 2 * ssm_group_count * ssm_state_size;
+            sc.ssm_conv_kernel = ssm_conv_kernel;
+        }
         if (has_ple && hc_mult > 0) {
             sc.ple_conv_channels = hc_mult * hidden_size;
             sc.ple_conv_hist = (ple.conv_kernel - 1) * ple.ngram_size;
@@ -283,17 +306,20 @@ private:
         TensorView indexer_q_norm;  // [qsa_idx_dim] F32
         TensorView indexer_k_norm;  // [qsa_idx_dim] F32
 
-        // Gated DeltaNet / SSM weights
+        // Gated DeltaNet / Mamba-2 SSM weights
         TensorView attn_qkv;       // [8192, hidden_size] (Qwen3.5)
         TensorView attn_gate;      // [4096, hidden_size] (Qwen3.5)
         TensorView attn_qkv_gate;  // [12288, hidden_size] (Qwen4 fused)
-        TensorView ssm_conv1d;     // [8192, 4]
-        TensorView ssm_a;          // [32]
-        TensorView ssm_dt_bias;    // [32]
+        TensorView ssm_in;         // [d_in_proj, hidden_size] (Nemotron-H Mamba-2)
+        TensorView ssm_conv1d;     // [8192, 4] or [6144, 4]
+        TensorView ssm_conv1d_b;   // [6144] F32 (Nemotron-H Mamba-2)
+        TensorView ssm_a;          // [32] or [64]
+        TensorView ssm_d;          // [64] (Nemotron-H Mamba-2 skip D)
+        TensorView ssm_dt_bias;    // [32] or [64]
         TensorView ssm_alpha;      // [32, hidden_size] (Qwen3.5)
         TensorView ssm_beta;       // [32, hidden_size] (Qwen3.5)
         TensorView ssm_beta_alpha; // [64, hidden_size] (Qwen4 fused [beta|alpha])
-        TensorView ssm_norm;       // [128]
+        TensorView ssm_norm;       // [128] or [8, 512]
         TensorView ssm_out;        // [hidden_size, 4096]
 
         // Qwen4 mHC 4-stream Hyper-Connection weights
@@ -382,6 +408,13 @@ private:
         HybridSequenceState& state,
         bool compute_logits,
         bool all_token_logits);
+    void forward_chunk_nemotron_h(
+        const std::int32_t* token_ids,
+        std::size_t n_tokens,
+        HybridSequenceState& state,
+        bool compute_logits,
+        bool all_token_logits,
+        SpecCheckpointBuffer* checkpoints = nullptr);
 
     DeviceContext& ctx_;
     Qwen35Config cfg_;

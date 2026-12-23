@@ -65,6 +65,7 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q4_0 = 2
 GGML_TYPE_Q5_0 = 6
+GGML_TYPE_Q5_1 = 7
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q4_K = 12
 GGML_TYPE_Q5_K = 13
@@ -364,6 +365,9 @@ def _ggml_tensor_nbytes(ggml_type: int, numel: int) -> int:
     if ggml_type == GGML_TYPE_Q5_0:
         assert numel % 32 == 0
         return (numel // 32) * 22  # 2B fp16 scale + 4B qh + 16B nibbles
+    if ggml_type == GGML_TYPE_Q5_1:
+        assert numel % 32 == 0
+        return (numel // 32) * 24  # 2B fp16 scale + 2B fp16 min + 4B qh + 16B nibbles
     if ggml_type == GGML_TYPE_MXFP4:
         assert numel % 32 == 0
         return (numel // 32) * 17  # 1B E8M0 scale + 16B nibbles
@@ -437,6 +441,22 @@ def _decode_ggml_to_f32_numpy(raw: bytes, ggml_type: int, numel: int) -> Any:
         hi = (((qs >> 4) & 0x0F).astype(np.int32) | xh_1) - 16
         vals = np.concatenate([lo, hi], axis=1).astype(np.float32)
         return (vals * d).reshape(-1)
+    if ggml_type == GGML_TYPE_Q5_1:
+        nb = numel // 32
+        blk_dt = np.dtype([("d", "<f2"), ("m", "<f2"), ("qh", "<u4"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=blk_dt, count=nb)
+        d = blocks["d"].astype(np.float32)[:, None]
+        m = blocks["m"].astype(np.float32)[:, None]
+        qh = blocks["qh"][:, None]  # [nb, 1] uint32
+        qs = blocks["qs"]           # [nb, 16] uint8
+        j_lo = np.arange(16, dtype=np.uint32)[None, :]
+        j_hi = np.arange(16, 32, dtype=np.uint32)[None, :]
+        xh_0 = (((qh >> j_lo) & 1) << 4).astype(np.int32)
+        xh_1 = (((qh >> j_hi) & 1) << 4).astype(np.int32)
+        lo = (qs & 0x0F).astype(np.int32) | xh_0
+        hi = ((qs >> 4) & 0x0F).astype(np.int32) | xh_1
+        vals = np.concatenate([lo, hi], axis=1).astype(np.float32)
+        return (vals * d + m).reshape(-1)
     if ggml_type == GGML_TYPE_MXFP4:
         nb = numel // 32
         blk_dt = np.dtype([("e", "u1"), ("qs", "u1", (16,))])
@@ -606,6 +626,7 @@ def _should_quantize_tensor(name: str, shape: list[int], group_size: int) -> boo
         "attn_sinks",
         "conv1d",
         "ssm_a",
+        "ssm_d",
         "ssm_dt",
         "ssm_beta_alpha",
         "ffn_gate_inp",
@@ -758,6 +779,12 @@ def convert_gguf_to_q4arc(
             else:
                 expanded_infos.append((split_idx, name, shape, ttype, abs_off, full_gguf_nbytes, 0))
 
+        all_3d_moe_div128 = all(
+            (sh[-1] % 128 == 0)
+            for _, nm, sh, _, _, _, _ in expanded_infos
+            if len(sh) == 3 and "_exps." in nm
+        )
+
         out_specs: list[tuple[str, int, list[int], int]] = []
         for split_idx, name, shape, ttype, abs_off, gguf_nbytes, split_half in expanded_infos:
             numel = 1
@@ -766,17 +793,17 @@ def convert_gguf_to_q4arc(
             if mode == "q4_g128_hq" and _should_quantize_tensor(name, shape, 32):
                 # Mixed-Precision HQ (matches Unsloth UD-Q4_K_XL precision!):
                 #   - token_embd.weight -> F16 (0 B GPU VRAM via mmap!)
-                #   - 3D MoE routed experts (*_exps.weight) -> Q4_ARC_G128 (compact 4-bit)
+                #   - 3D MoE routed experts (*_exps.weight) -> Q4_ARC_G128 (or homogeneous Q4_ARC_G32 if any K % 128 != 0)
                 #   - All sensitive 2D non-MoE layers (hc_*, attn_*, ssm_out, shexp, ple_*, indexer, output) -> Q8_ARC_G32 (0.2% error!)
                 if name == "token_embd.weight":
                     out_dt = DTYPE_F16
                     out_nbytes = numel * 2
-                elif len(shape) == 3 and "_exps." in name and (shape[-1] % 128 == 0):
+                elif len(shape) == 3 and "_exps." in name and all_3d_moe_div128 and (shape[-1] % 128 == 0):
                     out_dt = DTYPE_Q4_ARC_G128
                     sc_off = align_up(numel // 2, ALIGNMENT)
                     out_nbytes = align_up(sc_off + (numel // 128) * 2, ALIGNMENT)
                 elif len(shape) == 3 and "_exps." in name and (shape[-1] % 32 == 0):
-                    # Dimensions like GPT-OSS hidden=2880 are divisible by 32 but not 128 -> pack 3D experts in Q4_ARC_G32
+                    # Homogeneous Q4_ARC_G32 when K is divisible by 32 but not 128 (e.g. GPT-OSS 2880, Nemotron-3-Nano 1856)
                     out_dt = DTYPE_Q4_ARC_G32
                     sc_off = align_up(numel // 2, ALIGNMENT)
                     out_nbytes = align_up(sc_off + (numel // 32) * 2, ALIGNMENT)

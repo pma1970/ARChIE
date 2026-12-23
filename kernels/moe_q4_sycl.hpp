@@ -54,7 +54,8 @@ sycl::event moe_gate_up_swiglu_q4_arc_f32(
     bool use_geglu = false,
     bool use_oai_swiglu = false,
     const float* gate_bias = nullptr,   // optional [n_experts, moe_inter] F32 (GPT-OSS)
-    const float* up_bias = nullptr);    // optional [n_experts, moe_inter] F32 (GPT-OSS)
+    const float* up_bias = nullptr,     // optional [n_experts, moe_inter] F32 (GPT-OSS)
+    bool use_relu_sqr = false);         // Nemotron-H: 2-matrix MoE (up + relu^2, no gate!)
 
 // Fused MoE Expert Down projection + weighted sum over top_k experts + residual add:
 //   W_down_exps:  [n_experts, hidden_size, moe_inter] (Q4_ARC_G32 or Q4_ARC_G128)
@@ -126,7 +127,8 @@ sycl::event moe_grouped_gate_up_swiglu_q4_arc_f32(
     bool use_geglu = false,
     bool use_oai_swiglu = false,
     const float* gate_bias = nullptr,
-    const float* up_bias = nullptr);
+    const float* up_bias = nullptr,
+    bool use_relu_sqr = false);
 
 // Stage 2: Expert-Grouped Down projection + weighted atomic scatter + optional residual:
 // Reads W_down[e] ONCE from DRAM per tile of up to 8 tokens!

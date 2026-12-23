@@ -20,11 +20,15 @@ struct HybridStateConfig {
     std::size_t n_kv_heads = 4;
     std::size_t attn_head_dim = 256;
 
-    // Gated DeltaNet / SSM parameters
+    // Gated DeltaNet / Mamba-2 SSM parameters
     std::size_t ssm_n_v_heads = 32;
     std::size_t ssm_head_dim = 128;
+    std::size_t ssm_state_size = 0;   // 0 -> defaults to ssm_head_dim (DeltaNet 128x128); Mamba-2 uses 128 with head_dim=64
     std::size_t ssm_conv_channels = 8192;
     std::size_t ssm_conv_kernel = 4;  // stores kernel-1 = 3 history slots
+
+    // Optional per-layer state kind override (Nemotron-H: 0 = MoE/MLP stateless, 1 = Attention KV, 2 = Mamba-2 SSM)
+    std::vector<std::uint8_t> layer_kind;
 
     // Optional Qwen4 PLE dilated conv1d state (0 = disabled, e.g. Qwen 3.5)
     std::size_t ple_conv_channels = 0;  // hc * hidden_size = 8192
@@ -45,16 +49,30 @@ struct HybridStateConfig {
     std::size_t attn_head_dim_swa = 0;  // 256
     std::vector<std::uint8_t> is_swa_layer;
 
+    std::size_t effective_ssm_state_size() const noexcept {
+        return (ssm_state_size > 0) ? ssm_state_size : ssm_head_dim;
+    }
+
     bool is_full_attention_layer(std::size_t layer) const noexcept {
+        if (!layer_kind.empty() && layer < layer_kind.size()) {
+            return layer_kind[layer] == 1;
+        }
         if (is_gemma4 || is_mla) return true;
         return ((layer + 1) % full_attention_interval) == 0;
+    }
+
+    bool is_ssm_layer(std::size_t layer) const noexcept {
+        if (!layer_kind.empty() && layer < layer_kind.size()) {
+            return layer_kind[layer] == 2;
+        }
+        return !is_full_attention_layer(layer);
     }
 
     bool layer_is_swa(std::size_t layer) const noexcept {
         return is_gemma4 && layer < is_swa_layer.size() && is_swa_layer[layer] != 0;
     }
 
-    // Exact USM Device footprint of one HybridSequenceState (KV + QSA + DeltaNet + Conv + PLE)
+    // Exact USM Device footprint of one HybridSequenceState (KV + QSA + DeltaNet/Mamba2 + Conv + PLE)
     std::uint64_t estimate_state_bytes() const noexcept {
         if (is_mla) {
             return static_cast<std::uint64_t>(n_layers) * max_seq_len * attn_head_dim * sizeof(sycl::half);
@@ -73,7 +91,7 @@ struct HybridStateConfig {
         std::uint64_t n_attn = 0, n_ssm = 0;
         for (std::size_t l = 0; l < n_layers; ++l) {
             if (is_full_attention_layer(l)) ++n_attn;
-            else ++n_ssm;
+            else if (is_ssm_layer(l)) ++n_ssm;
         }
         const std::uint64_t kv_layer =
             static_cast<std::uint64_t>(max_seq_len) * n_kv_heads * attn_head_dim * sizeof(sycl::half);
@@ -83,7 +101,7 @@ struct HybridStateConfig {
         const std::uint64_t qsa_pool =
             has_qsa ? (static_cast<std::uint64_t>(max_seq_len / qsa_kpool) * qsa_idx_dim * sizeof(sycl::half)) : 0;
         const std::uint64_t ssm_layer =
-            static_cast<std::uint64_t>(ssm_n_v_heads) * ssm_head_dim * ssm_head_dim * sizeof(float);
+            static_cast<std::uint64_t>(ssm_n_v_heads) * ssm_head_dim * effective_ssm_state_size() * sizeof(float);
         const std::uint64_t conv_layer =
             static_cast<std::uint64_t>(ssm_conv_kernel - 1) * ssm_conv_channels * sizeof(float);
         const std::uint64_t ple_bytes =
@@ -99,10 +117,10 @@ struct HybridStateConfig {
     std::uint64_t estimate_spec_checkpoint_bytes(std::size_t max_draft = 4) const noexcept {
         std::uint64_t n_ssm = 0;
         for (std::size_t l = 0; l < n_layers; ++l) {
-            if (!is_full_attention_layer(l)) ++n_ssm;
+            if (is_ssm_layer(l)) ++n_ssm;
         }
         const std::uint64_t ssm_layer =
-            static_cast<std::uint64_t>(ssm_n_v_heads) * ssm_head_dim * ssm_head_dim * sizeof(float);
+            static_cast<std::uint64_t>(ssm_n_v_heads) * ssm_head_dim * effective_ssm_state_size() * sizeof(float);
         const std::uint64_t conv_layer =
             static_cast<std::uint64_t>(ssm_conv_kernel - 1) * ssm_conv_channels * sizeof(float);
         const std::uint64_t ple_bytes =
